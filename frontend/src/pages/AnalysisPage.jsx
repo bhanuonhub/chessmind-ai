@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Component, useRef, useState } from "react";
 import api from "../api/client";
 import AgentTracePanel from "../components/AgentTracePanel";
 import { getApiErrorMessage } from "../api/errors";
@@ -68,7 +68,17 @@ function MoveReview({ move, index, onSelect }) {
   );
 }
 
-export default function AnalysisPage() {
+class AnalysisRenderBoundary extends Component {
+  state = { error: null };
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error) { console.error("PGN review render failed", error); }
+  render() {
+    if (this.state.error) return <main className="min-h-[calc(100vh-4rem)] bg-[#0b1111] px-6 py-12 text-[#edf3ee]"><div role="alert" className="mx-auto max-w-2xl rounded-2xl border border-rose-300/20 bg-rose-300/[.07] p-5"><h1 className="text-lg font-semibold">The game review could not be displayed.</h1><p className="mt-2 text-sm text-rose-100/80">{this.state.error.message || "Refresh the page and try the analysis again."}</p></div></main>;
+    return this.props.children;
+  }
+}
+
+function AnalysisPageContent() {
   const [title, setTitle] = useState("Ruy Lopez Practice Game");
   const [pgn, setPgn] = useState(SAMPLE_PGN);
   const [analysis, setAnalysis] = useState(null);
@@ -82,6 +92,7 @@ export default function AnalysisPage() {
     setLoading(true); setError(""); setAnalysis(null); setAgentResult(null);
     try {
       const { data } = await api.post("/chess/analyze-pgn", { title, pgn, saveToDb: true });
+      if (!data?.summary || !Array.isArray(data.moveAnalysis)) throw new Error("The analysis service returned an incomplete game review. Please retry after the engine finishes deploying.");
       setAnalysis(data); setSelectedPly(0);
     } catch (err) { setError(getApiErrorMessage(err, "Game analysis failed. Please try again.")); }
     finally { setLoading(false); }
@@ -141,4 +152,8 @@ export default function AnalysisPage() {
       </div>
     </main>
   );
+}
+
+export default function AnalysisPage() {
+  return <AnalysisRenderBoundary><AnalysisPageContent /></AnalysisRenderBoundary>;
 }
