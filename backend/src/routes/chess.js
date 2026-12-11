@@ -104,7 +104,7 @@ router.post("/analyze-pgn", authenticateToken, async (req, res) => {
 
   const { title, pgn, saveToDb, maxPlies } = parsed.data;
   try {
-    const { summary, moveAnalysis } = await analyzeGamePgn({ pgn, maxPlies });
+    const { summary, moveAnalysis, evaluationGraph } = await analyzeGamePgn({ pgn, maxPlies });
     const { blunders, mistakes, inaccuracies } = summary;
 
     let savedGame = null;
@@ -128,6 +128,7 @@ router.post("/analyze-pgn", authenticateToken, async (req, res) => {
     res.json({
       summary,
       moveAnalysis,
+      evaluationGraph,
       savedGame,
     });
   } catch (err) {
