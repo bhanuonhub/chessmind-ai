@@ -11,11 +11,13 @@ export default function App() {
     const saved = localStorage.getItem("chessmind_user");
     return saved ? JSON.parse(saved) : null;
   });
+  const [theme, setTheme] = useState(() => localStorage.getItem("chessmind-theme") || "dark");
+  const updateUserRating = (rating) => setUser((previous) => { const next = { ...previous, rating }; localStorage.setItem("chessmind_user", JSON.stringify(next)); return next; });
 
   return (
     <BrowserRouter>
-      <div className="min-h-screen bg-slate-950 text-slate-100">
-        <Navbar user={user} onLogout={() => setUser(null)} />
+      <div data-theme={theme} className="min-h-screen bg-slate-950 text-slate-100">
+        <Navbar user={user} onLogout={() => setUser(null)} theme={theme} onToggleTheme={() => setTheme((current) => { const next = current === "dark" ? "light" : "dark"; localStorage.setItem("chessmind-theme", next); return next; })} />
         <Routes>
           <Route path="/login" element={<LoginPage onLogin={setUser} />} />
           <Route
@@ -28,7 +30,7 @@ export default function App() {
           />
           <Route
             path="/coach"
-            element={user ? <CoachDashboardPage /> : <Navigate to="/login" />}
+            element={user ? <CoachDashboardPage user={user} onRatingChange={updateUserRating} /> : <Navigate to="/login" />}
           />
           <Route path="*" element={<Navigate to={user ? "/play" : "/login"} />} />
         </Routes>

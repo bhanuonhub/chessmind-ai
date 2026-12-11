@@ -19,9 +19,45 @@ const moveSchema = z.object({
 const analyzePgnSchema = z.object({
   title: z.string().min(1).max(100).default("Uploaded PGN Game"),
   pgn: pgnSchema,
+  playerColor: z.enum(["auto", "w", "b", "unknown"]).default("auto"),
   saveToDb: z.boolean().default(true),
   maxPlies: z.number().int().min(1).max(160).default(120),
 });
+
+const saveGameSchema = z.object({
+  title: z.string().min(1).max(100),
+  pgn: pgnSchema,
+  playerColor: z.enum(["w", "b"]),
+});
+
+async function getGameMetadata(pgn, playerColorChoice, username) {
+  const game = new Chess();
+  game.loadPgn(pgn);
+  const headers = game.header();
+  const history = game.history({ verbose: true });
+  const playerColor = playerColorChoice === "w" || playerColorChoice === "b"
+    ? playerColorChoice
+    : playerColorChoice === "unknown"
+      ? null
+      : String(headers.White || "").toLowerCase() === String(username || "").toLowerCase()
+        ? "w"
+        : String(headers.Black || "").toLowerCase() === String(username || "").toLowerCase() ? "b" : null;
+  let result = headers.Result || "*";
+  if (result === "*" && game.isCheckmate()) result = game.turn() === "w" ? "0-1" : "1-0";
+  if (result === "*" && game.isDraw()) result = "1/2-1/2";
+  const playerResult = result === "*" ? "unfinished" : result === "1/2-1/2" ? "draw" : playerColor ? (result === (playerColor === "w" ? "1-0" : "0-1") ? "win" : "loss") : null;
+
+  let openingName = "Unknown";
+  try {
+    const openingPosition = headers.FEN ? new Chess(headers.FEN) : new Chess();
+    history.slice(0, Math.min(8, history.length)).forEach((move) => openingPosition.move({ from: move.from, to: move.to, ...(move.promotion ? { promotion: move.promotion } : {}) }));
+    const opening = await runOpeningExplorer({ fen: openingPosition.fen() });
+    if (opening.openingName && opening.openingName !== "Out of Masters Opening Book" && opening.openingName !== "Unnamed Opening") openingName = opening.openingName;
+  } catch (err) {
+    console.warn("Opening lookup skipped while saving a game:", err.message);
+  }
+  return { result, playerColor, playerResult, openingName };
+}
 
 router.post("/opening-explorer", authenticateToken, async (req, res) => {
   const parsed = OpeningInputSchema.safeParse(req.body);
@@ -112,20 +148,24 @@ router.post("/analyze-pgn", authenticateToken, async (req, res) => {
   const parsed = analyzePgnSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
 
-  const { title, pgn, saveToDb, maxPlies } = parsed.data;
+  const { title, pgn, playerColor, saveToDb, maxPlies } = parsed.data;
   try {
     const { summary, moveAnalysis, evaluationGraph } = await analyzeGamePgn({ pgn, maxPlies });
     const { blunders, mistakes, inaccuracies } = summary;
+    const gameMetadata = await getGameMetadata(pgn, playerColor, req.user.username);
+    Object.assign(summary, gameMetadata);
 
     let savedGame = null;
     if (saveToDb) {
       const dbRes = await query(
-        `INSERT INTO games (user_id, title, pgn, blunders_count, mistakes_count, inaccuracies_count, analysis_summary)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+        `INSERT INTO games (user_id, title, pgn, result, opening_name, blunders_count, mistakes_count, inaccuracies_count, analysis_summary)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, title, result, opening_name, created_at`,
         [
           req.user.userId,
           title,
           pgn,
+          gameMetadata.result,
+          gameMetadata.openingName,
           blunders,
           mistakes,
           inaccuracies,
@@ -151,15 +191,47 @@ router.post("/analyze-pgn", authenticateToken, async (req, res) => {
   }
 });
 
+router.post("/games", authenticateToken, async (req, res) => {
+  const parsed = saveGameSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
+  try {
+    const metadata = await getGameMetadata(parsed.data.pgn, parsed.data.playerColor, req.user.username);
+    const analysisSummary = { source: "play-vs-stockfish", playerColor: metadata.playerColor, playerResult: metadata.playerResult };
+    const result = await query(
+      `INSERT INTO games (user_id, title, pgn, result, opening_name, analysis_summary)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, title, result, opening_name, created_at`,
+      [req.user.userId, parsed.data.title, parsed.data.pgn, metadata.result, metadata.openingName, JSON.stringify(analysisSummary)]
+    );
+    return res.status(201).json({ game: { ...result.rows[0], analysis_summary: analysisSummary } });
+  } catch (err) {
+    return res.status(500).json({ error: "Could not save the completed game", message: err.message });
+  }
+});
+
 router.get("/games", authenticateToken, async (req, res) => {
   try {
     const result = await query(
-      "SELECT id, title, result, opening_name, blunders_count, mistakes_count, inaccuracies_count, created_at FROM games WHERE user_id = $1 ORDER BY created_at DESC",
+      "SELECT id, title, pgn, result, opening_name, blunders_count, mistakes_count, inaccuracies_count, analysis_summary, created_at FROM games WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100",
       [req.user.userId]
     );
     res.json({ games: result.rows });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/games/:gameId", authenticateToken, async (req, res) => {
+  const parsedId = z.string().uuid().safeParse(req.params.gameId);
+  if (!parsedId.success) return res.status(400).json({ error: "Invalid game ID" });
+  try {
+    const result = await query(
+      "SELECT id, title, pgn, result, opening_name, blunders_count, mistakes_count, inaccuracies_count, analysis_summary, created_at FROM games WHERE id = $1 AND user_id = $2",
+      [parsedId.data, req.user.userId]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: "Game not found" });
+    return res.json({ game: result.rows[0] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 

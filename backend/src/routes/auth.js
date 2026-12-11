@@ -114,4 +114,14 @@ router.get("/me", authenticateToken, async (req, res) => {
   }
 });
 
+router.put("/rating", authenticateToken, async (req, res) => {
+  const parsed = z.object({ rating: z.number().int().min(100).max(4000) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Rating must be a whole number from 100 to 4000" });
+  try {
+    const result = await query("UPDATE users SET rating = $1 WHERE id = $2 RETURNING id, rating", [parsed.data.rating, req.user.userId]);
+    if (!result.rows[0]) return res.status(404).json({ error: "User not found" });
+    return res.json({ user: result.rows[0] });
+  } catch (err) { return res.status(500).json({ error: "Could not update rating", message: err.message }); }
+});
+
 export default router;

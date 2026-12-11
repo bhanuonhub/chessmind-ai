@@ -6,6 +6,7 @@ import { getBoardTheme } from "../utils/boardThemes";
 import api from "../api/client";
 import AgentTracePanel from "../components/AgentTracePanel";
 import { getApiErrorMessage } from "../api/errors";
+import { useLocation } from "react-router-dom";
 
 const SAMPLE_PGN = `1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O`;
 const formatEval = (cp, mate) => mate !== null && mate !== undefined
@@ -83,8 +84,10 @@ class AnalysisRenderBoundary extends Component {
 }
 
 function AnalysisPageContent() {
-  const [title, setTitle] = useState("Ruy Lopez Practice Game");
-  const [pgn, setPgn] = useState(SAMPLE_PGN);
+  const location = useLocation();
+  const [title, setTitle] = useState(() => location.state?.title || "Ruy Lopez Practice Game");
+  const [pgn, setPgn] = useState(() => location.state?.pgn || SAMPLE_PGN);
+  const [playerColor, setPlayerColor] = useState(() => location.state?.playerColor || "auto");
   const [analysis, setAnalysis] = useState(null);
   const [agentResult, setAgentResult] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -101,7 +104,7 @@ function AnalysisPageContent() {
   const runAnalysis = async () => {
     setLoading(true); setError(""); setAnalysis(null); setAgentResult(null);
     try {
-      const { data } = await api.post("/chess/analyze-pgn", { title, pgn, saveToDb: true });
+      const { data } = await api.post("/chess/analyze-pgn", { title, pgn, playerColor, saveToDb: true });
       if (!data?.summary || !Array.isArray(data.moveAnalysis)) throw new Error("The analysis service returned an incomplete game review. Please retry after the engine finishes deploying.");
       setAnalysis(data); setSelectedPly(0);
     } catch (err) { setError(getApiErrorMessage(err, "Game analysis failed. Please try again.")); }
@@ -171,6 +174,13 @@ function AnalysisPageContent() {
     const next = repertoire.filter((item) => item.id !== id);
     setRepertoire(next); localStorage.setItem("chessmind-repertoire", JSON.stringify(next));
   };
+  const downloadReport = () => {
+    if (!analysis) return;
+    const lines = [`# ${title}`, "", `- Opening: ${analysis.summary.openingName || "Unknown"}`, `- Result: ${analysis.summary.playerResult || analysis.summary.result || "Unknown"}`, `- Accuracy: ${analysis.summary.gameAccuracy ?? "—"}%`, `- White / Black accuracy: ${analysis.summary.whiteAccuracy ?? "—"}% / ${analysis.summary.blackAccuracy ?? "—"}%`, `- Blunders: ${analysis.summary.blunders} · Mistakes: ${analysis.summary.mistakes} · Inaccuracies: ${analysis.summary.inaccuracies}`, "", "## Move analysis", "", "| Ply | Move | Classification | Eval (White) | Loss (cp) | Best alternative |", "|---:|---|---|---:|---:|---|"];
+    analysis.moveAnalysis.forEach((move) => lines.push(`| ${move.ply} | ${move.color === "w" ? "White" : "Black"} ${move.move} | ${move.classification} | ${formatEval(move.evaluationCp, move.mateIn)} | ${move.lossCp ?? "—"} | ${move.bestAlternative || "—"} |`));
+    lines.push("", "## PGN", "", pgn);
+    const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/markdown" })); const link = document.createElement("a"); link.href = url; link.download = `${title.replace(/[^a-z0-9-_]+/gi, "-")}-analysis.md`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const openRepertoireEntry = async (item) => {
     setSelectedPly(0); setOpeningPreviewFen(item.fen); setOpeningLoading(true); setOpeningError("");
     try { const { data } = await api.post("/chess/opening-explorer", { fen: item.fen }); setOpening(data); }
@@ -187,7 +197,7 @@ function AnalysisPageContent() {
               <div className="mb-3 flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-medium">PGN game</h2><p className="mt-1 text-xs text-[#85928c]">Paste notation or upload a .pgn file.</p></div><input ref={fileInput} type="file" accept=".pgn,application/x-chess-pgn,text/plain" className="hidden" onChange={uploadPgn}/><button onClick={() => fileInput.current?.click()} className="rounded-xl border border-white/10 px-3 py-2 text-xs text-[#c4d0c8] hover:bg-white/[.06]">Upload PGN file</button></div>
               <input value={title} onChange={(event) => setTitle(event.target.value)} className="mb-3 w-full rounded-xl border border-white/[.09] bg-[#0b1111] p-3 text-sm outline-none focus:border-emerald-300/40" placeholder="Game title" aria-label="Game title"/>
               <textarea rows={6} value={pgn} onChange={(event) => setPgn(event.target.value)} className="w-full rounded-xl border border-white/[.09] bg-[#0b1111] p-3 font-mono text-xs leading-relaxed text-[#d4ded7] outline-none focus:border-emerald-300/40" aria-label="PGN notation" placeholder="Paste PGN notation here…"/>
-              <div className="mt-3 flex flex-wrap items-center gap-3"><button onClick={runAnalysis} disabled={loading || !pgn.trim()} className="rounded-xl bg-[#45c994] px-4 py-3 text-sm font-semibold text-[#092018] transition hover:bg-[#63d9aa] disabled:cursor-wait disabled:opacity-60">{loading ? "Stockfish is analyzing…" : "Analyze game with Stockfish ↗"}</button>{analysis&&<button onClick={askCoachOnGame} disabled={loading} className="rounded-xl border border-sky-300/20 bg-sky-300/[.06] px-4 py-3 text-sm text-sky-100 hover:bg-sky-300/[.12] disabled:opacity-50">Get AI coaching plan</button>}{loading&&<span role="status" className="text-xs text-[#9aa89f]">Analyzing up to 120 half-moves with Stockfish. This can take a few minutes.</span>}</div>
+              <div className="mt-3 flex flex-wrap items-center gap-3"><label className="text-xs text-[#9aa89f]">My side <select value={playerColor} onChange={(e) => setPlayerColor(e.target.value)} className="ml-2 rounded-lg border border-white/10 bg-[#0b1111] px-2 py-2"><option value="auto">Auto-detect</option><option value="w">White</option><option value="b">Black</option><option value="unknown">Unknown</option></select></label><button onClick={runAnalysis} disabled={loading || !pgn.trim()} className="rounded-xl bg-[#45c994] px-4 py-3 text-sm font-semibold text-[#092018] transition hover:bg-[#63d9aa] disabled:cursor-wait disabled:opacity-60">{loading ? "Stockfish is analyzing…" : "Analyze game with Stockfish ↗"}</button>{analysis&&<button onClick={downloadReport} className="rounded-xl border border-emerald-300/20 px-4 py-3 text-sm text-emerald-100">Download report</button>}{analysis&&<button onClick={askCoachOnGame} disabled={loading} className="rounded-xl border border-sky-300/20 bg-sky-300/[.06] px-4 py-3 text-sm text-sky-100 hover:bg-sky-300/[.12] disabled:opacity-50">Get AI coaching plan</button>}{loading&&<span role="status" className="text-xs text-[#9aa89f]">Analyzing up to 120 half-moves with Stockfish. This can take a few minutes.</span>}</div>
               {error&&<div role="alert" className="mt-4 rounded-xl border border-rose-300/20 bg-rose-300/[.07] p-3 text-sm text-rose-200">{error}</div>}
             </div>
             {analysis&&<>

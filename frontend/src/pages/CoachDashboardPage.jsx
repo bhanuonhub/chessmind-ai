@@ -1,120 +1,48 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import api from "../api/client";
 import AgentTracePanel from "../components/AgentTracePanel";
 
-export default function CoachDashboardPage() {
-  const [goal, setGoal] = useState(
-    "Check my saved games in the database and fetch recent Lichess games for 'DrNykterstein' to compare opening choices and suggest a personalized training plan."
-  );
-  const [agentResult, setAgentResult] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [games, setGames] = useState([]);
+const download = (contents, name, type) => { const url = URL.createObjectURL(new Blob([contents], { type })); const link = document.createElement("a"); link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); };
+const resultLabel = (game) => game.analysis_summary?.playerResult || (game.result === "1/2-1/2" ? "draw" : "saved");
 
-  const loadGames = async () => {
-    const { data } = await api.get("/chess/games");
-    setGames(data.games || []);
+export default function CoachDashboardPage({ user, onRatingChange }) {
+  const navigate = useNavigate();
+  const [games, setGames] = useState([]); const [logs, setLogs] = useState([]); const [goal, setGoal] = useState("Review my recent games, identify recurring weaknesses, and make a focused training plan.");
+  const [agentResult, setAgentResult] = useState(null); const [loading, setLoading] = useState(false); const [pageError, setPageError] = useState("");
+  const [rating, setRating] = useState(String(user?.rating || 1200)); const [ratingHistory, setRatingHistory] = useState(() => { try { return JSON.parse(localStorage.getItem(`chessmind-rating-history-${user?.id}`) || "[]"); } catch { return []; } });
+  const loadData = async () => {
+    const [gameResult, logResult] = await Promise.allSettled([api.get("/chess/games"), api.get("/agent/logs")]);
+    if (gameResult.status === "fulfilled") setGames(gameResult.value.data.games || []); else setPageError("Could not load your saved games.");
+    if (logResult.status === "fulfilled") setLogs(logResult.value.data.logs || []);
   };
-
-  useEffect(() => {
-    loadGames();
-  }, []);
-
-  const runAgent = async (e) => {
-    e.preventDefault();
-    setLoading(true);
-    try {
-      const { data } = await api.post("/agent/ask", { goal });
-      setAgentResult(data);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleApprove = async (pending) => {
-    setLoading(true);
-    try {
-      const { data } = await api.post("/agent/approve", {
-        toolName: pending.toolName,
-        inputs: pending.inputs,
-      });
-      setAgentResult(data);
-      await loadGames();
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleReject = () => {
-    setAgentResult((prev) => ({
-      ...prev,
-      pendingApproval: null,
-      finalResponse: "Action rejected by user. No changes were made to the database.",
-    }));
-  };
-
-  return (
-    <div className="max-w-6xl mx-auto p-6 space-y-6">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="space-y-4">
-          <h2 className="text-xl font-bold">AI Chess Coach & Autonomous Tool Agent</h2>
-          <form onSubmit={runAgent} className="space-y-3">
-            <textarea
-              rows={4}
-              value={goal}
-              onChange={(e) => setGoal(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700 rounded p-3 text-sm"
-              placeholder="Ask your chess agent anything..."
-            />
-            <button
-              type="submit"
-              disabled={loading}
-              className="bg-emerald-600 hover:bg-emerald-500 px-4 py-2 rounded text-sm font-semibold"
-            >
-              Run LangGraph Agent
-            </button>
-          </form>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-lg p-4">
-            <h3 className="text-sm font-semibold text-slate-300 mb-2">
-              Saved Games History ({games.length})
-            </h3>
-            <div className="space-y-2 max-h-56 overflow-y-auto text-xs">
-              {games.map((g) => (
-                <div key={g.id} className="bg-slate-950 p-2 rounded flex justify-between items-center">
-                  <div>
-                    <div className="font-semibold text-slate-200">{g.title}</div>
-                    <div className="text-slate-500">ID: {g.id}</div>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-red-400">Blunders: {g.blunders_count}</span> •{" "}
-                    <span className="text-amber-400">Mistakes: {g.mistakes_count}</span>
-                    <div>
-                      <button
-                        onClick={() =>
-                          setGoal(`Delete my saved game with ID ${g.id} from the database.`)
-                        }
-                        className="text-red-400 underline mt-1"
-                      >
-                        Ask Agent to Delete (Tests Approval Gate)
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ))}
-              {games.length === 0 && (
-                <p className="text-slate-500">No games saved yet. Analyze a PGN first!</p>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <AgentTracePanel
-          result={agentResult}
-          loading={loading}
-          onApprove={handleApprove}
-          onReject={handleReject}
-        />
-      </div>
-    </div>
-  );
+  useEffect(() => { loadData(); }, []);
+  const stats = useMemo(() => {
+    const complete = games.filter((game) => ["win", "loss", "draw"].includes(game.analysis_summary?.playerResult));
+    return {
+      wins: complete.filter((g) => g.analysis_summary.playerResult === "win").length,
+      losses: complete.filter((g) => g.analysis_summary.playerResult === "loss").length,
+      draws: complete.filter((g) => g.analysis_summary.playerResult === "draw").length,
+      accuracy: games.map((g) => g.analysis_summary?.gameAccuracy).filter((value) => value != null && Number.isFinite(Number(value))).map(Number),
+      blunders: games.flatMap((g) => g.analysis_summary?.blunderPatterns || []),
+      ranges: games.reduce((acc, g) => { for (const side of ["white", "black"]) for (const phase of ["early", "middle", "late"]) acc[phase] += Number(g.analysis_summary?.errorsByMoveRange?.[side]?.[phase] || 0); return acc; }, { early: 0, middle: 0, late: 0 }),
+      openings: Object.values(games.filter((g) => g.opening_name && g.opening_name !== "Unknown" && g.analysis_summary?.gameAccuracy != null).reduce((acc, g) => { const row = acc[g.opening_name] || (acc[g.opening_name] = { name: g.opening_name, games: 0, accuracy: 0, errors: 0 }); row.games += 1; row.accuracy += Number(g.analysis_summary.gameAccuracy); row.errors += Number(g.blunders_count || 0) + Number(g.mistakes_count || 0) + Number(g.inaccuracies_count || 0); return acc; }, {})).map((row) => ({ ...row, accuracy: Math.round(row.accuracy / row.games) })).sort((a, b) => a.accuracy - b.accuracy),
+    };
+  }, [games]);
+  const averageAccuracy = stats.accuracy.length ? Math.round(stats.accuracy.reduce((a, b) => a + b, 0) / stats.accuracy.length) : null;
+  const addRating = async (event) => { event.preventDefault(); setPageError(""); try { const value = Number(rating); const { data } = await api.put("/auth/rating", { rating: value }); onRatingChange?.(data.user.rating); const next = [...ratingHistory, { rating: value, date: new Date().toISOString() }].slice(-30); setRatingHistory(next); localStorage.setItem(`chessmind-rating-history-${user?.id}`, JSON.stringify(next)); } catch (err) { setPageError(err.response?.data?.error || "Could not save this rating."); } };
+  const runAgent = async (event) => { event.preventDefault(); setLoading(true); setPageError(""); try { const { data } = await api.post("/agent/ask", { goal }); setAgentResult(data); await loadData(); } catch (err) { setPageError(err.response?.data?.error || "The coach request failed."); } finally { setLoading(false); } };
+  const total = stats.wins + stats.losses + stats.draws;
+  const ratingMin = Math.min(1000, ...ratingHistory.map((entry) => entry.rating)); const ratingMax = Math.max(1400, ...ratingHistory.map((entry) => entry.rating));
+  const points = ratingHistory.map((entry, index) => `${index * 100 / Math.max(1, ratingHistory.length - 1)},${100 - ((entry.rating - ratingMin) / Math.max(1, ratingMax - ratingMin)) * 100}`).join(" ");
+  const card = "rounded-2xl border border-white/[.09] bg-[#111a18] p-5";
+  return <main className="min-h-[calc(100vh-4rem)] bg-[#0b1111] px-4 py-7 text-[#edf3ee] sm:px-7 lg:px-10"><div className="mx-auto max-w-[1440px] space-y-6">
+    <header className="border-b border-white/[.08] pb-5"><p className="text-[11px] font-semibold uppercase tracking-[.24em] text-emerald-300">PLAYER PROFILE</p><h1 className="mt-2 text-3xl font-semibold tracking-[-.04em]">Your chess, in focus.</h1><p className="mt-2 text-sm text-[#91a09a]">{user?.username || "Player"} · {games.length} games in your personal library</p></header>
+    {pageError && <div role="alert" className="rounded-xl border border-rose-300/20 bg-rose-300/[.07] p-3 text-sm text-rose-200">{pageError}</div>}
+    <section className="grid gap-3 grid-cols-2 xl:grid-cols-5">{[["Games", games.length], ["Wins", stats.wins], ["Losses", stats.losses], ["Draws", stats.draws], ["Avg. accuracy", averageAccuracy == null ? "—" : `${averageAccuracy}%`]].map(([label, value]) => <div className={card} key={label}><div className="text-xs text-[#87958e]">{label}</div><div className="mt-2 text-3xl font-semibold">{value}</div>{label === "Games" && total > 0 && <div className="mt-1 text-[10px] text-[#74827b]">{total} completed</div>}</div>)}</section>
+    <section className="grid gap-5 lg:grid-cols-2"><div className={card}><div className="flex items-start justify-between gap-3"><div><p className="text-[11px] uppercase tracking-[.18em] text-[#83938c]">Rating progress</p><h2 className="mt-1 text-lg">Self-reported rating</h2></div><strong className="text-2xl text-emerald-200">{user?.rating || 1200}</strong></div><form onSubmit={addRating} className="mt-4 flex gap-2"><input type="number" min="100" max="4000" value={rating} onChange={(e) => setRating(e.target.value)} aria-label="Current chess rating" className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#0b1111] px-3 py-2 text-sm"/><button className="rounded-xl bg-emerald-400 px-4 py-2 text-sm font-semibold text-[#092018]">Save rating</button></form>{ratingHistory.length > 1 ? <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="mt-5 h-28 w-full overflow-visible"><polyline fill="none" stroke="#55d6a1" strokeWidth="2.5" vectorEffect="non-scaling-stroke" points={points}/></svg> : <p className="mt-4 text-xs text-[#85928c]">Save at least two rating snapshots to see a progress line. History is stored in this browser.</p>}</div>
+      <div className={card}><p className="text-[11px] uppercase tracking-[.18em] text-[#83938c]">Recurring weaknesses</p><h2 className="mt-1 text-lg">Where errors happen</h2><div className="mt-4 space-y-3">{Object.entries(stats.ranges).map(([phase, count]) => <div key={phase} className="grid grid-cols-[80px_1fr_28px] items-center gap-3 text-xs"><span className="capitalize text-[#9aa79f]">{phase} game</span><div className="h-2 rounded-full bg-white/[.07]"><div className="h-full rounded-full bg-amber-300" style={{ width: `${stats.blunders.length ? Math.min(100, count / Math.max(1, games.length * 3) * 100) : 0}%` }}/></div><strong>{count}</strong></div>)}</div><p className="mt-3 text-[10px] text-[#74827b]">Counts come from analyzed games and include inaccuracies, mistakes, and blunders.</p>{stats.blunders.length > 0 && <p className="mt-3 text-xs text-amber-100">Tracked blunder patterns: {stats.blunders.slice(0, 4).map((b) => `${b.moveNumber}${b.color === "w" ? "." : "..."} ${b.move}`).join(" · ")}</p>}{stats.openings.length > 0 && <div className="mt-4 border-t border-white/[.08] pt-3"><p className="text-[10px] uppercase tracking-wider text-[#82918a]">Opening weaknesses · lowest accuracy</p>{stats.openings.slice(0, 3).map((opening) => <div key={opening.name} className="mt-2 flex justify-between gap-3 text-xs"><span className="truncate">{opening.name} · {opening.games} game{opening.games === 1 ? "" : "s"}</span><span className="shrink-0 text-amber-100">{opening.accuracy}% · {opening.errors} errors</span></div>)}</div>}</div></section>
+    <section className="grid gap-5 xl:grid-cols-[minmax(0,1.1fr)_minmax(320px,.9fr)]"><div className={card}><div className="flex items-center justify-between"><div><p className="text-[11px] uppercase tracking-[.18em] text-[#83938c]">Personal library</p><h2 className="mt-1 text-lg">Saved games & analysis</h2></div><button onClick={() => navigate("/analyze")} className="rounded-lg border border-emerald-300/20 px-3 py-2 text-xs text-emerald-100">Analyze PGN</button></div><div className="mt-4 space-y-2">{games.map((g) => <article key={g.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[.06] bg-[#0b1111] p-3"><div className="min-w-0"><h3 className="truncate text-sm font-medium">{g.title}</h3><p className="mt-1 text-[10px] text-[#82918a]">{g.opening_name || "Unknown opening"} · {new Date(g.created_at).toLocaleDateString()} · {resultLabel(g)}{g.analysis_summary?.gameAccuracy != null ? ` · ${g.analysis_summary.gameAccuracy}% accuracy` : ""}</p></div><div className="flex gap-2"><button onClick={() => navigate("/analyze", { state: { pgn: g.pgn, title: g.title, playerColor: g.analysis_summary?.playerColor } })} className="rounded-lg border border-white/10 px-2.5 py-1.5 text-xs">Review</button><button onClick={() => download(g.pgn, `${(g.title || "game").replace(/[^a-z0-9-_]+/gi, "-")}.pgn`, "application/x-chess-pgn")} className="rounded-lg border border-white/10 px-2.5 py-1.5 text-xs">PGN</button>{g.analysis_summary?.gameAccuracy != null && <button onClick={() => download(`# ${g.title}\n\n- Result: ${resultLabel(g)}\n- Opening: ${g.opening_name}\n- Accuracy: ${g.analysis_summary.gameAccuracy}%\n- Blunders: ${g.blunders_count}\n- Mistakes: ${g.mistakes_count}\n- Inaccuracies: ${g.inaccuracies_count}\n\n## Weakness patterns\n${(g.analysis_summary.blunderPatterns || []).map((b) => `- Move ${b.moveNumber}: ${b.move} (${b.lossCp} cp lost)` ).join("\n") || "No recorded blunders."}\n\nPGN\n\n${g.pgn}`, `${(g.title || "analysis").replace(/[^a-z0-9-_]+/gi, "-")}-analysis.md`, "text/markdown")} className="rounded-lg border border-emerald-300/20 px-2.5 py-1.5 text-xs text-emerald-100">Report</button>}</div></article>)}{games.length === 0 && <p className="rounded-xl bg-white/[.035] p-4 text-sm text-[#89978f]">No games saved yet. Play and save a completed game, or analyze a PGN.</p>}</div></div>
+      <div className="space-y-5"><div className={card}><p className="text-[11px] uppercase tracking-[.18em] text-[#83938c]">Personalized coach</p><h2 className="mt-1 text-lg">Ask the chess agent</h2><form onSubmit={runAgent} className="mt-3 space-y-3"><textarea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} className="w-full rounded-xl border border-white/10 bg-[#0b1111] p-3 text-sm"/><button disabled={loading} className="rounded-xl bg-emerald-400 px-4 py-2.5 text-sm font-semibold text-[#092018] disabled:opacity-50">{loading ? "Reviewing…" : "Build my training plan"}</button></form>{agentResult && <div className="mt-4"><AgentTracePanel result={agentResult} loading={loading}/></div>}</div><div className={card}><div className="flex items-center justify-between"><div><p className="text-[11px] uppercase tracking-[.18em] text-[#83938c]">Agent history</p><h2 className="mt-1 text-lg">Recent AI analyses</h2></div><span className="text-xs text-[#82918a]">{logs.length}</span></div><div className="mt-3 max-h-72 space-y-2 overflow-y-auto">{logs.map((log) => <details key={log.id} className="rounded-xl bg-[#0b1111] p-3"><summary className="cursor-pointer text-xs text-[#d1dbd5]">{log.goal}<span className="ml-2 text-[10px] text-[#82918a]">{log.status} · {new Date(log.created_at).toLocaleDateString()}</span></summary><p className="mt-2 whitespace-pre-wrap text-[11px] text-[#9aa79f]">{log.final_response || "No response recorded"}</p><pre className="mt-2 overflow-auto text-[9px] text-emerald-100">{JSON.stringify(log.tool_calls, null, 2)}</pre></details>)}{logs.length === 0 && <p className="text-xs text-[#89978f]">Your agent runs and tool traces will appear here.</p>}</div></div></div></section>
+  </div></main>;
 }

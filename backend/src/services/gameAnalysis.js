@@ -40,6 +40,8 @@ export async function analyzeGamePgn({ pgn, maxPlies = 120, depth = 10 }) {
   let inaccuracies = 0;
   let brilliantMoves = 0;
   const accuracyByColor = { w: [], b: [] };
+  const errorsByMoveRange = { white: { early: 0, middle: 0, late: 0 }, black: { early: 0, middle: 0, late: 0 } };
+  const blunderPatterns = [];
   let beforeEval = await runStockfishEvaluation({ fen: replay.fen(), depth, multiPv: 3 });
   const evaluationGraph = [{ ply: 0, evaluationCp: beforeEval.evaluationCp, mateIn: beforeEval.mateIn }];
 
@@ -72,6 +74,11 @@ export async function analyzeGamePgn({ pgn, maxPlies = 120, depth = 10 }) {
     if (classification === "Blunder") blunders += 1;
     if (classification === "Mistake") mistakes += 1;
     if (classification === "Inaccuracy") inaccuracies += 1;
+    if (["Blunder", "Mistake", "Inaccuracy"].includes(classification)) {
+      const range = Math.ceil((index + 1) / 2) <= 10 ? "early" : Math.ceil((index + 1) / 2) <= 30 ? "middle" : "late";
+      errorsByMoveRange[move.color === "w" ? "white" : "black"][range] += 1;
+      if (classification === "Blunder") blunderPatterns.push({ moveNumber: Math.ceil((index + 1) / 2), color: move.color, move: played.san, lossCp, bestAlternative: beforeEval.bestMove, range });
+    }
 
     moveAnalysis.push({
       ply: index + 1,
@@ -113,6 +120,8 @@ export async function analyzeGamePgn({ pgn, maxPlies = 120, depth = 10 }) {
       mistakes,
       inaccuracies,
       brilliantMoves,
+      errorsByMoveRange,
+      blunderPatterns,
       whiteAccuracy: roundedAverage(accuracyByColor.w),
       blackAccuracy: roundedAverage(accuracyByColor.b),
       gameAccuracy: roundedAverage([...accuracyByColor.w, ...accuracyByColor.b]),

@@ -1,3 +1,17 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+[data-theme="light"] { background: #f2f5f2; color: #16211c; }
+[data-theme="light"] nav { background: #ffffff; border-color: #dce5df; }
+[data-theme="light"] nav a, [data-theme="light"] nav span { color: #34443b; }
+[data-theme="light"] main { background: #f2f5f2 !important; color: #18251e !important; }
+[data-theme="light"] section, [data-theme="light"] article, [data-theme="light"] details { background-color: #ffffff !important; border-color: #dce5df !important; }
+[data-theme="light"] textarea, [data-theme="light"] input, [data-theme="light"] select { background-color: #f8faf8 !important; color: #17231c !important; border-color: #d5dfd8 !important; }
+[data-theme="light"] h1, [data-theme="light"] h2, [data-theme="light"] h3, [data-theme="light"] strong, [data-theme="light"] summary { color: #18251e; }
+[data-theme="light"] p, [data-theme="light"] label, [data-theme="light"] span { color: inherit; }
+[data-theme="light"] button:not(.bg-emerald-400):not(.bg-\[\#45c994\]) { color: #304239; border-color: #d5dfd8; }
+[data-theme="light"] .bg-\[\#0b1111\], [data-theme="light"] .bg-\[\#101816\], [data-theme="light"] .bg-\[\#111a18\] { background-color: #fff !important; }
+[data-theme="light"] .text-\[\#edf3ee\], [data-theme="light"] .text-\[\#d1dbd5\], [data-theme="light"] .text-\[\#d4ded7\], [data-theme="light"] .text-\[\#dfe8e1\] { color: #18251e !important; }
+[data-theme="light"] .text-\[\#91a09a\], [data-theme="light"] .text-\[\#85928c\], [data-theme="light"] .text-\[\#82918a\], [data-theme="light"] .text-\[\#9aa79f\], [data-theme="light"] .text-\[\#aab7b0\] { color: #596a60 !important; }
+[data-theme="light"] .border-white\/\[\.08\], [data-theme="light"] .border-white\/\[\.09\], [data-theme="light"] .border-white\/\[\.07\], [data-theme="light"] .border-white\/10 { border-color: #dce5df !important; }

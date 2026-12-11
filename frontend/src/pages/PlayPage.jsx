@@ -39,6 +39,8 @@ export default function PlayPage() {
   const [thinkTimeMs, setThinkTimeMs] = useState(3000);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [difficulty, setDifficulty] = useState("medium");
+  const [playerColor, setPlayerColor] = useState("w");
+  const [saveStatus, setSaveStatus] = useState("");
   const [positionAnalysis, setPositionAnalysis] = useState(null);
   const [analyzedFen, setAnalyzedFen] = useState("");
   const [positionLoading, setPositionLoading] = useState(false);
@@ -191,13 +193,15 @@ export default function PlayPage() {
     setStatus(target === moveHistory.length ? "Latest position" : `Reviewing move ${target} of ${moveHistory.length}`);
   };
 
-  const undoMove = () => navigateTo(cursor - 1);
+  const undoMove = () => {
+    const lastMove = moveHistory[cursor - 1];
+    navigateTo(lastMove && lastMove.color !== playerColor ? cursor - 2 : cursor - 1);
+  };
   const redoMove = () => navigateTo(cursor + 1);
 
   const restartGame = () => {
     cancelAnalysis();
-    playRequestId.current += 1;
-    setAiThinking(false);
+    const request = ++playRequestId.current;
     const next = new Chess(initialFen);
     setMoveHistory([]);
     setCursor(0);
@@ -207,15 +211,19 @@ export default function PlayPage() {
     setPositionAnalysis(null);
     setAnalyzedFen("");
     setAgentResult(null);
-    setStatus(`Game restarted · ${next.turn() === "w" ? "White" : "Black"} to move`);
+    setAiThinking(next.turn() !== playerColor);
+    setStatus(next.turn() === playerColor ? `Game restarted · ${next.turn() === "w" ? "White" : "Black"} to move` : "Game restarted · Stockfish is thinking…");
     setError("");
+    setSaveStatus("");
+    if (next.turn() !== playerColor) void requestComputerMove(next, [], request);
   };
 
-  const startNewGame = () => {
+  const startNewGame = (chosenColor = playerColor) => {
     cancelAnalysis();
     const next = new Chess();
     setInitialFen(next.fen());
-    setOrientation("white");
+    setPlayerColor(chosenColor);
+    setOrientation(chosenColor === "w" ? "white" : "black");
     setGame(next);
     setFenText(next.fen());
     setMoveHistory([]);
@@ -224,10 +232,16 @@ export default function PlayPage() {
     setPositionAnalysis(null);
     setAnalyzedFen("");
     setAgentResult(null);
-    setStatus("New game · White to move");
+    setStatus(chosenColor === "w" ? "New game · White to move" : "New game · Stockfish is thinking…");
     setError("");
     setAiThinking(false);
     playRequestId.current += 1;
+    setSaveStatus("");
+    if (chosenColor === "b") {
+      const request = playRequestId.current;
+      setAiThinking(true);
+      void requestComputerMove(next, [], request);
+    }
   };
 
   const onPgnFile = async (event) => {
@@ -283,8 +297,25 @@ export default function PlayPage() {
     }
   };
 
+  const requestComputerMove = async (position, priorHistory, playRequest) => {
+    try {
+      const { data } = await api.post("/chess/ai-move", { fen: position.fen(), difficulty, depth, thinkTimeMs });
+      if (data.fen && playRequest === playRequestId.current) {
+        const aiGame = new Chess(position.fen());
+        const aiMove = data.from && data.to ? aiGame.move({ from: data.from, to: data.to, ...(data.promotion ? { promotion: data.promotion } : {}) }) : null;
+        const serverPosition = new Chess(data.fen);
+        const completeHistory = aiMove ? [...priorHistory, makeMoveRecord(aiMove)] : priorHistory;
+        setMoveHistory(completeHistory); setCursor(completeHistory.length); setGame(serverPosition); setFenText(serverPosition.fen());
+        setStatus(serverPosition.isGameOver() ? "Game complete" : `ChessMind played ${data.move} · Your turn`);
+      }
+    } catch (err) {
+      if (playRequest === playRequestId.current) { setStatus("Engine move unavailable"); setError(getApiErrorMessage(err, "The chess move request failed.")); }
+    } finally { if (playRequest === playRequestId.current) setAiThinking(false); }
+  };
+
   const applyHumanMove = async (from, to) => {
     if (aiThinking) return false;
+    if (game.turn() !== playerColor) return false;
     const nextGame = new Chess(game.fen());
     let move;
     try { move = nextGame.move({ from, to, promotion: "q" }); } catch { return false; }
@@ -303,35 +334,20 @@ export default function PlayPage() {
     setError("");
     if (nextGame.isGameOver()) return true;
     setAiThinking(true);
-    try {
-      const { data } = await api.post("/chess/ai-move", {
-        fen: nextGame.fen(),
-        difficulty,
-        depth,
-        thinkTimeMs,
-      });
-      if (data.fen && playRequest === playRequestId.current) {
-        const aiGame = new Chess(nextGame.fen());
-        const aiMove = data.from && data.to
-          ? aiGame.move({ from: data.from, to: data.to, ...(data.promotion ? { promotion: data.promotion } : {}) })
-          : null;
-        const serverPosition = new Chess(data.fen);
-        if (aiMove) {
-          const completeHistory = [...movesAfterHuman, makeMoveRecord(aiMove)];
-          setMoveHistory(completeHistory);
-          setCursor(completeHistory.length);
-        }
-        setGame(serverPosition);
-        setFenText(serverPosition.fen());
-        setStatus(serverPosition.isGameOver() ? "Game complete" : `ChessMind played ${data.move} · Your turn`);
-      }
-    } catch (err) {
-      if (playRequest === playRequestId.current) {
-        setStatus("Engine move unavailable");
-        setError(getApiErrorMessage(err, "The chess move request failed."));
-      }
-    } finally { if (playRequest === playRequestId.current) setAiThinking(false); }
+    await requestComputerMove(nextGame, movesAfterHuman, playRequest);
     return true;
+  };
+
+  const saveCompletedGame = async () => {
+    try {
+      const finalPosition = replayPosition(initialFen, moveHistory, moveHistory.length);
+      if (!finalPosition.isGameOver()) return setError("Finish the game before saving it as completed.");
+      const result = finalPosition.isCheckmate() ? (finalPosition.turn() === "w" ? "0-1" : "1-0") : "1/2-1/2";
+      const exportGame = replayPosition(initialFen, moveHistory, moveHistory.length);
+      exportGame.header("Event", "ChessMind AI vs Stockfish"); exportGame.header("White", playerColor === "w" ? "You" : "ChessMind AI"); exportGame.header("Black", playerColor === "b" ? "You" : "ChessMind AI"); exportGame.header("Result", result);
+      const { data } = await api.post("/chess/games", { title: `Stockfish game · ${new Date().toLocaleDateString()}`, pgn: exportGame.pgn({ maxWidth: 80 }), playerColor });
+      setSaveStatus(`Saved to your library${data.game?.opening_name ? ` · ${data.game.opening_name}` : ""}`); setError("");
+    } catch (err) { setError(getApiErrorMessage(err, "Could not save this completed game.")); }
   };
 
   const onSquareClick = (square) => {
@@ -341,7 +357,7 @@ export default function PlayPage() {
       return;
     }
     const piece = game.get(square);
-    if (piece && piece.color === game.turn()) setSelected(square);
+    if (piece && piece.color === game.turn() && piece.color === playerColor) setSelected(square);
     else setSelected(null);
   };
   const onDrop = (from, to) => applyHumanMove(from, to);
@@ -430,6 +446,8 @@ export default function PlayPage() {
             <p className="mt-2 max-w-2xl text-sm text-[#91a09a]">Play, explore any position, and see what the engine sees.</p>
           </div>
           <div className="flex items-center gap-3">
+            <label className="text-xs uppercase tracking-widest text-[#81908a]" htmlFor="player-side">Play as</label>
+            <select id="player-side" value={playerColor} onChange={(e) => startNewGame(e.target.value)} className="rounded-xl border border-white/10 bg-[#141d1b] px-3 py-2.5 text-sm outline-none focus:border-emerald-400/60"><option value="w">White</option><option value="b">Black</option></select>
             <label className="text-xs uppercase tracking-widest text-[#81908a]" htmlFor="difficulty">Engine</label>
             <select id="difficulty" value={difficulty} onChange={(e) => setDifficulty(e.target.value)} className="rounded-xl border border-white/10 bg-[#141d1b] px-4 py-2.5 text-sm outline-none focus:border-emerald-400/60">
               <option value="easy">Casual</option><option value="medium">Balanced</option><option value="hard">Strong</option>
@@ -456,6 +474,8 @@ export default function PlayPage() {
               <input ref={pgnInput} type="file" accept=".pgn,application/x-chess-pgn,text/plain" className="hidden" onChange={onPgnFile} />
               <button onClick={() => pgnInput.current?.click()} disabled={pgnLoading || aiThinking} className="rounded-lg border border-emerald-300/20 bg-emerald-300/[.06] px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-300/[.12] disabled:opacity-40">{pgnLoading ? "Loading PGN…" : "Upload PGN"}</button>
               <button onClick={exportPgn} disabled={cursor === 0} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-[#aab7b0] hover:bg-white/[.06] disabled:opacity-35">Export PGN</button>
+              {game.isGameOver() && cursor === moveHistory.length && <button onClick={saveCompletedGame} className="rounded-lg border border-emerald-300/20 bg-emerald-300/[.06] px-3 py-2 text-xs text-emerald-100">Save completed game</button>}
+              {saveStatus && <span role="status" className="text-xs text-emerald-200">{saveStatus}</span>}
             </div>
             <div className="grid gap-0 lg:grid-cols-[54px_minmax(0,1fr)]">
               <div className="hidden items-center justify-center py-6 lg:flex"><div className="relative h-full min-h-[360px] w-3 overflow-hidden rounded-full bg-[#dce2dd] shadow-inner"><div className="absolute bottom-0 w-full bg-[#38bd8b] transition-[height] duration-500" style={{height:`${evalPct}%`}}/><span className="absolute -bottom-6 left-1/2 -translate-x-1/2 text-[9px] text-[#80918b]">W</span><span className="absolute -top-5 left-1/2 -translate-x-1/2 text-[9px] text-[#80918b]">B</span></div></div>
