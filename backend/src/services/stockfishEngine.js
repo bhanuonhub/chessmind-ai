@@ -6,6 +6,7 @@ import { fenSchema } from "../validation/chessInputs.js";
 const ENGINE_SOURCE = "Stockfish 19 Lite WASM (UCI)";
 const MAX_DEPTH = 20;
 const MAX_MULTIPV = 3;
+const MAX_THINK_TIME_MS = 10_000;
 const MAX_PENDING_REQUESTS = 5;
 const READY_TIMEOUT_MS = 10_000;
 const SEARCH_TIMEOUT_MS = 20_000;
@@ -38,6 +39,7 @@ export const StockfishInputSchema = z.object({
   fen: fenSchema,
   depth: z.number().int().min(1).max(MAX_DEPTH).default(12),
   multiPv: z.number().int().min(1).max(MAX_MULTIPV).default(3),
+  thinkTimeMs: z.number().int().min(500).max(MAX_THINK_TIME_MS).default(3_000),
 });
 
 let worker = null;
@@ -236,7 +238,7 @@ function ensureWorker() {
   return readyPromise;
 }
 
-function runSearch({ fen, depth, multiPv }) {
+function runSearch({ fen, depth, multiPv, thinkTimeMs }) {
   const turn = new Chess(fen).turn();
   return new Promise((resolve, reject) => {
     activeSearch = {
@@ -272,7 +274,7 @@ function runSearch({ fen, depth, multiPv }) {
     try {
       sendCommand(`setoption name MultiPV value ${multiPv}`);
       sendCommand(`position fen ${fen}`);
-      sendCommand(`go depth ${depth}`);
+      sendCommand(`go depth ${depth} movetime ${thinkTimeMs}`);
     } catch (error) {
       activeSearch = null;
       clearTimeout(search.timeout);

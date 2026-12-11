@@ -12,6 +12,8 @@ const router = express.Router();
 const moveSchema = z.object({
   fen: fenSchema,
   difficulty: z.enum(["easy", "medium", "hard"]).default("medium"),
+  depth: z.number().int().min(1).max(20).default(12),
+  thinkTimeMs: z.number().int().min(500).max(10_000).default(3_000),
 });
 
 const analyzePgnSchema = z.object({
@@ -41,7 +43,7 @@ router.post("/ai-move", authenticateToken, async (req, res) => {
   const parsed = moveSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
 
-  const { fen, difficulty } = parsed.data;
+  const { fen, difficulty, depth, thinkTimeMs } = parsed.data;
   try {
     const chess = new Chess(fen);
     if (chess.isGameOver()) {
@@ -61,8 +63,12 @@ router.post("/ai-move", authenticateToken, async (req, res) => {
       });
     }
 
-    const depth = difficulty === "hard" ? 14 : 9;
-    const sf = await runStockfishEvaluation({ fen, depth, multiPv: difficulty === "hard" ? 3 : 1 });
+    const sf = await runStockfishEvaluation({
+      fen,
+      depth,
+      multiPv: difficulty === "hard" ? 3 : 1,
+      thinkTimeMs,
+    });
     if (!sf.bestMoveUci) {
       return res.status(409).json({ error: "No legal move is available in this position", code: "GAME_OVER" });
     }
