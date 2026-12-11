@@ -19,6 +19,13 @@ test("PGN analysis uses Stockfish per position and returns real alternatives", a
   assert.equal(typeof result.moveAnalysis[0].evaluationCp, "number");
   assert.equal(typeof result.moveAnalysis[0].bestAlternativeUci, "string");
   assert.equal(result.moveAnalysis[0].evaluationPerspective, "white");
+  assert.equal(result.moveAnalysis[0].candidateMoves.length, 3);
+  assert.equal(Array.isArray(result.moveAnalysis[0].principalVariation), true);
+  assert.equal(typeof result.moveAnalysis[0].accuracy, "number");
+  assert.equal(result.evaluationGraph.length, 5);
+  assert.equal(typeof result.summary.gameAccuracy, "number");
+  assert.equal(typeof result.summary.whiteAccuracy, "number");
+  assert.equal(typeof result.summary.blackAccuracy, "number");
 });
 
 test("PGN analysis reports when the requested ply cap truncates a game", async () => {
@@ -32,6 +39,7 @@ test("PGN analysis reports when the requested ply cap truncates a game", async (
   assert.equal(result.summary.analyzedPlies, 2);
   assert.equal(result.summary.truncated, true);
   assert.equal(result.moveAnalysis.length, 2);
+  assert.equal(result.evaluationGraph.length, 3);
 });
 
 after(async () => {
