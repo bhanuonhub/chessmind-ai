@@ -1,4 +1,6 @@
 import { Component, useRef, useState } from "react";
+import { Chess } from "chess.js";
+import { Chessboard } from "react-chessboard";
 import api from "../api/client";
 import AgentTracePanel from "../components/AgentTracePanel";
 import { getApiErrorMessage } from "../api/errors";
@@ -14,6 +16,57 @@ const classificationStyle = {
   Inaccuracy: "border-sky-300/20 bg-sky-300/10 text-sky-100",
   Good: "border-emerald-300/20 bg-emerald-300/10 text-emerald-100",
 };
+
+const pieceValue = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
+function findTacticalMotifs(fen) {
+  const chess = new Chess(fen);
+  const turn = chess.turn();
+  const enemy = turn === "w" ? "b" : "w";
+  const pieces = [];
+  for (const rank of "87654321") for (const file of "abcdefgh") {
+    const square = `${file}${rank}`;
+    const piece = chess.get(square);
+    if (piece) pieces.push({ square, ...piece });
+  }
+  const alerts = [];
+  const threatened = pieces.filter((piece) => piece.color === enemy && piece.type !== "k" && chess.isAttacked(piece.square, turn));
+  const hanging = threatened.filter((piece) => chess.attackers(piece.square, enemy).length < chess.attackers(piece.square, turn).length || chess.attackers(piece.square, enemy).length === 0);
+  if (hanging.length) alerts.push({ title: "Loose or attacked pieces", detail: `${hanging.map((piece) => `${piece.type.toUpperCase()} on ${piece.square}`).join(", ")} ${hanging.length === 1 ? "is" : "are"} attacked with fewer defenders. Check the exchange before capturing.` });
+
+  for (const candidate of chess.moves({ verbose: true })) {
+    const after = new Chess(fen);
+    after.move({ from: candidate.from, to: candidate.to, ...(candidate.promotion ? { promotion: candidate.promotion } : {}) });
+    const movedPiece = after.get(candidate.to);
+    if (!movedPiece || movedPiece.type === "k") continue;
+    const forked = pieces.filter((piece) => piece.color === enemy && piece.type !== "k" && piece.square !== candidate.to && pieceValue[piece.type] > pieceValue[movedPiece.type] && after.isAttacked(piece.square, turn) && after.attackers(piece.square, turn).includes(candidate.to));
+    if (forked.length >= 2) {
+      alerts.push({ title: "Fork opportunity", detail: `${candidate.san} attacks ${forked.map((piece) => `${piece.type.toUpperCase()} on ${piece.square}`).join(" and ")}.` });
+      break;
+    }
+  }
+
+  const king = pieces.find((piece) => piece.color === turn && piece.type === "k");
+  if (king) {
+    const kf = king.square.charCodeAt(0), kr = Number(king.square[1]);
+    const directions = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+    for (const [df, dr] of directions) {
+      let f = kf + df, r = kr + dr, blocker = null;
+      while (f >= 97 && f <= 104 && r >= 1 && r <= 8) {
+        const square = `${String.fromCharCode(f)}${r}`;
+        const piece = chess.get(square);
+        if (piece) {
+          if (!blocker && piece.color === turn) blocker = { square, piece };
+          else if (blocker && piece.color === enemy && (piece.type === "q" || (df === 0 || dr === 0) && piece.type === "r" || Math.abs(df) === Math.abs(dr) && piece.type === "b")) {
+            alerts.push({ title: "Pinned piece", detail: `${blocker.piece.type.toUpperCase()} on ${blocker.square} is pinned to the king by a ${piece.type.toUpperCase()} on ${square}.` });
+            break;
+          } else break;
+        }
+        f += df; r += dr;
+      }
+    }
+  }
+  return alerts;
+}
 
 function EvaluationGraph({ points, selectedPly, onSelect }) {
   if (!points?.length) return null;
@@ -86,6 +139,11 @@ function AnalysisPageContent() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selectedPly, setSelectedPly] = useState(0);
+  const [opening, setOpening] = useState(null);
+  const [openingLoading, setOpeningLoading] = useState(false);
+  const [openingError, setOpeningError] = useState("");
+  const [openingPreviewFen, setOpeningPreviewFen] = useState("");
+  const [repertoire, setRepertoire] = useState(() => { try { return JSON.parse(localStorage.getItem("chessmind-repertoire") || "[]"); } catch { return []; } });
   const fileInput = useRef(null);
 
   const runAnalysis = async () => {
@@ -126,6 +184,40 @@ function AnalysisPageContent() {
   })));
   const advancedReviewReady = Boolean(analysis?.evaluationGraph && analysis.moveAnalysis.every((move) => Array.isArray(move.candidateMoves) && move.accuracy != null));
   const moveAtSelectedPly = analysis?.moveAnalysis.find((move) => move.ply === selectedPly);
+  const selectedMovePosition = selectedPly === 0 ? analysis?.moveAnalysis[0]?.fenBefore : moveAtSelectedPly?.fen;
+  const boardFen = openingPreviewFen || selectedMovePosition;
+  const tacticalAlerts = boardFen ? findTacticalMotifs(boardFen) : [];
+  const exploreOpening = async () => {
+    if (!boardFen) return;
+    setOpeningLoading(true); setOpeningError(""); setOpening(null); setOpeningPreviewFen("");
+    try { const { data } = await api.post("/chess/opening-explorer", { fen: boardFen }); setOpening(data); }
+    catch (err) { setOpeningError(getApiErrorMessage(err, "Could not load Lichess opening data.")); }
+    finally { setOpeningLoading(false); }
+  };
+  const previewContinuation = async (san) => {
+    try {
+      const next = new Chess(boardFen); next.move(san); const nextFen = next.fen();
+      setOpeningPreviewFen(nextFen); setOpeningLoading(true); setOpeningError("");
+      const { data } = await api.post("/chess/opening-explorer", { fen: nextFen }); setOpening(data);
+    } catch (err) { setOpeningError(getApiErrorMessage(err, "That continuation could not be explored right now.")); }
+    finally { setOpeningLoading(false); }
+  };
+  const saveOpeningToRepertoire = () => {
+    if (!opening || !boardFen) return;
+    const item = { id: `${opening.eco}-${boardFen}`, name: opening.openingName, eco: opening.eco, fen: boardFen, savedAt: new Date().toISOString() };
+    const next = [item, ...repertoire.filter((entry) => entry.id !== item.id)].slice(0, 30);
+    setRepertoire(next); localStorage.setItem("chessmind-repertoire", JSON.stringify(next));
+  };
+  const removeFromRepertoire = (id) => {
+    const next = repertoire.filter((item) => item.id !== id);
+    setRepertoire(next); localStorage.setItem("chessmind-repertoire", JSON.stringify(next));
+  };
+  const openRepertoireEntry = async (item) => {
+    setSelectedPly(0); setOpeningPreviewFen(item.fen); setOpeningLoading(true); setOpeningError("");
+    try { const { data } = await api.post("/chess/opening-explorer", { fen: item.fen }); setOpening(data); }
+    catch (err) { setOpeningError(getApiErrorMessage(err, "Could not reload this repertoire position.")); }
+    finally { setOpeningLoading(false); }
+  };
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-[#0b1111] px-4 py-7 text-[#edf3ee] sm:px-7 lg:px-10">
       <div className="mx-auto max-w-[1440px]">
@@ -147,14 +239,22 @@ function AnalysisPageContent() {
                 {!advancedReviewReady&&<div role="status" className="mt-3 rounded-xl border border-amber-300/15 bg-amber-300/[.04] px-3 py-2 text-xs text-amber-100">The API is still returning its previous analysis format. Engine candidate comparisons and accuracy metrics appear after the backend redeploy completes.</div>}
                 {analysis.summary.truncated&&<p className="mt-3 text-xs text-amber-200">Analyzed {analysis.summary.analyzedPlies} of {analysis.summary.totalPlies} plies due to the game analysis limit.</p>}
                 <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#9aa89f]"><span>{analysis.summary.totalMoves} moves</span><span>{analysis.summary.analyzedPlies}/{analysis.summary.totalPlies} plies analyzed</span><span className="text-sky-200">Inaccuracies: {analysis.summary.inaccuracies}</span><span className="text-emerald-200">Good: {analysis.moveAnalysis.filter((move) => move.classification === "Good").length}</span></div>
-                <EvaluationGraph points={graphPoints} selectedPly={selectedPly} onSelect={setSelectedPly}/>
+                <EvaluationGraph points={graphPoints} selectedPly={selectedPly} onSelect={(ply) => { setSelectedPly(ply); setOpeningPreviewFen(""); setOpening(null); }}/>
                 {moveAtSelectedPly&&<div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300/15 bg-amber-300/[.04] px-3 py-2 text-xs text-[#c8d3cc]"><span className="text-amber-200">Graph selection: ply {moveAtSelectedPly.ply} · {moveAtSelectedPly.color === "w" ? "White" : "Black"} {moveAtSelectedPly.move}</span><span>Eval {formatEval(moveAtSelectedPly.evaluationCp, moveAtSelectedPly.mateIn)}</span><button className="ml-auto text-emerald-200 underline" onClick={() => document.getElementById(`review-move-${selectedPly}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}>Review move</button></div>}
+                {boardFen&&<div className="mt-4 grid gap-4 lg:grid-cols-[minmax(260px,.85fr)_minmax(0,1.15fr)]">
+                  <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-3"><div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">Position preview</h3><span className="font-mono text-[10px] text-[#82918a]">{new Chess(boardFen).turn() === "w" ? "White" : "Black"} to move</span></div><div className="mx-auto max-w-[420px]"><Chessboard position={boardFen} boardWidth={360} arePiecesDraggable={false} customDarkSquareStyle={{ backgroundColor: "#54786c" }} customLightSquareStyle={{ backgroundColor: "#dce7d8" }} customBoardStyle={{ borderRadius: "10px" }} /></div><button onClick={exploreOpening} disabled={openingLoading} className="mt-3 w-full rounded-xl border border-emerald-300/20 bg-emerald-300/[.06] px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-300/[.12] disabled:opacity-50">{openingLoading ? "Checking Lichess database…" : "Recognize opening & explore ↗"}</button><p className="mt-2 break-all font-mono text-[9px] text-[#718078]">{boardFen}</p></section>
+                  <div className="space-y-3">
+                    <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-4"><div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-medium">Tactical scan</h3><p className="mt-1 text-[10px] text-[#82918a]">Attack map and legal move patterns · verify exchanges yourself.</p></div><span className="text-[10px] text-[#738078]">{tacticalAlerts.length} alert{tacticalAlerts.length === 1 ? "" : "s"}</span></div>{tacticalAlerts.length ? <div className="mt-3 space-y-2">{tacticalAlerts.map((alert) => <div key={alert.title} className="rounded-xl border border-amber-300/10 bg-amber-300/[.045] p-3"><div className="text-xs font-medium text-amber-100">{alert.title}</div><p className="mt-1 text-[11px] text-[#c2cec7]">{alert.detail}</p></div>)}</div> : <p className="mt-3 rounded-xl bg-white/[.035] p-3 text-xs text-[#98a69e]">No obvious hanging pieces, forks or absolute pins were found.</p>}</section>
+                    <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-4"><div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-medium">Opening explorer</h3><p className="mt-1 text-[10px] text-[#82918a]">Master game statistics from the Lichess Opening Explorer.</p></div>{opening&&<button onClick={saveOpeningToRepertoire} className="rounded-lg border border-emerald-300/20 px-2.5 py-1.5 text-[10px] text-emerald-100">Save to repertoire</button>}</div>{openingError&&<p role="alert" className="mt-3 text-xs text-rose-200">{openingError}</p>}{opening&&<><div className="mt-3 flex items-baseline gap-2"><strong className="text-sm text-emerald-100">{opening.openingName}</strong><span className="font-mono text-[10px] text-[#82918a]">{opening.eco}</span></div><p className="mt-1 text-[10px] text-[#9aa79f]">{opening.totalGames.toLocaleString()} master games · White {opening.whiteWinRatePct}% · Draw {opening.drawRatePct}% · Black {opening.blackWinRatePct}%</p>{opening.topContinuations.length>0&&<div className="mt-3 space-y-1">{opening.topContinuations.map((line) => <button key={line.san} onClick={() => previewContinuation(line.san)} className="flex w-full items-center justify-between rounded-lg bg-white/[.035] px-3 py-2 text-left text-[11px] hover:bg-white/[.07]"><span className="font-mono text-emerald-100">{line.san}</span><span className="text-[#96a49c]">{line.games.toLocaleString()} games · W/D/L {line.whiteWins}/{line.draws}/{line.blackWins}</span></button>)}</div>}</>}</section>
+                  </div>
+                </div>}
                 <div className="mt-4 text-[10px] text-[#75837c]">{analysis.summary.source} · evaluations shown from White's perspective</div>
               </div>
-              <div className="rounded-[24px] border border-white/[.09] bg-[#111a18] p-4 sm:p-5"><div className="mb-3"><h2 className="text-lg font-medium">Move-by-move review</h2><p className="mt-1 text-xs text-[#85928c]">Open a move for its principal variation, best-move reasoning and candidate comparison.</p></div><div className="space-y-2">{analysis.moveAnalysis.map((move) => <div id={`review-move-${move.ply}`} key={move.ply}><MoveReview move={move} index={move.ply} onSelect={setSelectedPly}/></div>)}</div></div>
+              <div className="rounded-[24px] border border-white/[.09] bg-[#111a18] p-4 sm:p-5"><div className="mb-3"><h2 className="text-lg font-medium">Move-by-move review</h2><p className="mt-1 text-xs text-[#85928c]">Open a move for its principal variation, best-move reasoning and candidate comparison.</p></div><div className="space-y-2">{analysis.moveAnalysis.map((move) => <div id={`review-move-${move.ply}`} key={move.ply}><MoveReview move={move} index={move.ply} onSelect={(ply) => { setSelectedPly(ply); setOpeningPreviewFen(""); }}/></div>)}</div></div>
             </>}
           </section>
-          <aside className="space-y-5"><div className="rounded-[24px] border border-white/[.09] bg-[#111a18] p-5"><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-[#83938c]">How labels work</p><h2 className="mt-1 text-lg font-medium">Engine-backed review</h2><p className="mt-2 text-xs leading-relaxed text-[#85928c]">Each move is compared with Stockfish's evaluation before and after it. Losses of 50, 100 and 300 centipawns mark an inaccuracy, mistake and blunder. The graph tracks White's actual engine score at each position.</p><div className="mt-4 space-y-2 text-xs">{[["Brilliant", "Top engine move, ≤10 cp loss, and the moved piece can be captured."], ["Good", "Less than 50 cp lost."], ["Inaccuracy", "50–99 cp lost."], ["Mistake", "100–299 cp lost."], ["Blunder", "300+ cp lost." ]].map(([label, text])=><div key={label} className="flex gap-2"><span className={`shrink-0 rounded-md border px-2 py-1 ${classificationStyle[label]}`}>{label}</span><span className="pt-1 text-[#9aa79f]">{text}</span></div>)}</div><p className="mt-4 text-[10px] leading-relaxed text-[#75837c]">Classification depends on the selected engine depth and time. Brilliant detection is a conservative heuristic, not a formal chess standard.</p></div>{agentResult&&<AgentTracePanel result={agentResult} loading={loading}/>}</aside>
+          <aside className="space-y-5"><div className="rounded-[24px] border border-white/[.09] bg-[#111a18] p-5"><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-[#83938c]">How labels work</p><h2 className="mt-1 text-lg font-medium">Engine-backed review</h2><p className="mt-2 text-xs leading-relaxed text-[#85928c]">Each move is compared with Stockfish's evaluation before and after it. Losses of 50, 100 and 300 centipawns mark an inaccuracy, mistake and blunder. The graph tracks White's actual engine score at each position.</p><div className="mt-4 space-y-2 text-xs">{[["Brilliant", "Top engine move, ≤10 cp loss, and the moved piece can be captured."], ["Good", "Less than 50 cp lost."], ["Inaccuracy", "50–99 cp lost."], ["Mistake", "100–299 cp lost."], ["Blunder", "300+ cp lost." ]].map(([label, text])=><div key={label} className="flex gap-2"><span className={`shrink-0 rounded-md border px-2 py-1 ${classificationStyle[label]}`}>{label}</span><span className="pt-1 text-[#9aa79f]">{text}</span></div>)}</div><p className="mt-4 text-[10px] leading-relaxed text-[#75837c]">Classification depends on the selected engine depth and time. Brilliant detection is a conservative heuristic, not a formal chess standard.</p></div>
+          <div className="rounded-[24px] border border-white/[.09] bg-[#111a18] p-5"><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-[#83938c]">Your saved lines</p><h2 className="mt-1 text-lg font-medium">Opening repertoire</h2><p className="mt-1 text-[10px] text-[#82918a]">Saved in this browser on this device.</p>{repertoire.length ? <div className="mt-3 space-y-2">{repertoire.map((item) => <div key={item.id} className="flex items-center gap-2 rounded-xl bg-white/[.035] p-2.5"><button onClick={() => openRepertoireEntry(item)} className="min-w-0 flex-1 text-left"><span className="block truncate text-xs text-emerald-100">{item.name}</span><span className="font-mono text-[10px] text-[#82918a]">{item.eco}</span></button><button aria-label={`Remove ${item.name}`} onClick={() => removeFromRepertoire(item.id)} className="rounded-lg px-2 py-1 text-xs text-rose-200 hover:bg-rose-300/10">Remove</button></div>)}</div> : <p className="mt-3 text-xs text-[#89978f]">Explore a position and save its recognized opening here.</p>}</div>{agentResult&&<AgentTracePanel result={agentResult} loading={loading}/>}</aside>
         </div>
       </div>
     </main>

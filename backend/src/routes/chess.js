@@ -3,7 +3,7 @@ import { z } from "zod";
 import { Chess } from "chess.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { query } from "../config/db.js";
-import { EvalInputSchema, runStockfishEvaluation } from "../tools/chessTools.js";
+import { EvalInputSchema, runStockfishEvaluation, OpeningInputSchema, runOpeningExplorer } from "../tools/chessTools.js";
 import { analyzeGamePgn } from "../services/gameAnalysis.js";
 import { fenSchema, pgnSchema, validationErrorResponse } from "../validation/chessInputs.js";
 
@@ -21,6 +21,16 @@ const analyzePgnSchema = z.object({
   pgn: pgnSchema,
   saveToDb: z.boolean().default(true),
   maxPlies: z.number().int().min(1).max(160).default(120),
+});
+
+router.post("/opening-explorer", authenticateToken, async (req, res) => {
+  const parsed = OpeningInputSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
+  try {
+    return res.json(await runOpeningExplorer(parsed.data));
+  } catch (err) {
+    return res.status(502).json({ error: "Lichess Opening Explorer is temporarily unavailable", code: "OPENING_EXPLORER_UNAVAILABLE", message: err.message });
+  }
 });
 
 router.post("/analyze-position", authenticateToken, async (req, res) => {
