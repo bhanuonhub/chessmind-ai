@@ -4,6 +4,8 @@ import { Chessboard } from "react-chessboard";
 import api from "../api/client";
 import AgentTracePanel from "../components/AgentTracePanel";
 import { getApiErrorMessage } from "../api/errors";
+import { findTacticalMotifs } from "../utils/tacticalMotifs";
+import { getBoardTheme } from "../utils/boardThemes";
 
 const fmtScore = (cp, mate) => mate !== null && mate !== undefined
   ? `M${Math.abs(mate)}`
@@ -42,6 +44,14 @@ export default function PlayPage() {
   const [positionLoading, setPositionLoading] = useState(false);
   const [status, setStatus] = useState("Ready to play · White to move");
   const [agentResult, setAgentResult] = useState(null);
+  const [coachQuestion, setCoachQuestion] = useState("");
+  const [candidateA, setCandidateA] = useState("1");
+  const [candidateB, setCandidateB] = useState("2");
+  const [puzzle, setPuzzle] = useState(null);
+  const [puzzleFen, setPuzzleFen] = useState("");
+  const [puzzleStatus, setPuzzleStatus] = useState("");
+  const [puzzleSolved, setPuzzleSolved] = useState(false);
+  const [boardTheme, setBoardTheme] = useState(() => localStorage.getItem("chessmind-board-theme") || "wood");
   const [agentLoading, setAgentLoading] = useState(false);
   const [aiThinking, setAiThinking] = useState(false);
   const [pgnLoading, setPgnLoading] = useState(false);
@@ -337,20 +347,74 @@ export default function PlayPage() {
   const onDrop = (from, to) => applyHumanMove(from, to);
 
   const askAgentAboutPosition = async () => {
+    const goal = coachQuestion.trim() || "Explain this chess position, its best continuation, and any threats.";
+    return askCoach(goal);
+  };
+
+  const askCoach = async (goal, extraContext = {}) => {
     setAgentLoading(true); setError("");
     try {
       const { data } = await api.post("/agent/ask", {
-        goal: "Evaluate my current chess board position with Stockfish, check if it matches any known opening in the Lichess Opening Explorer, and explain the best plan for White.",
-        context: { fen: game.fen() },
+        goal,
+        context: { fen: game.fen(), stockfish: positionAnalysis ? { evaluationCp: positionAnalysis.evaluationCp, mateIn: positionAnalysis.mateIn, bestMove: positionAnalysis.bestMove, variations: positionAnalysis.variations } : null, recentMoves: moveHistory.slice(-20).map((move) => move.san), ...extraContext },
       });
       setAgentResult(data);
     } catch (err) { setError(getApiErrorMessage(err, "The coaching request failed.")); }
     finally { setAgentLoading(false); }
   };
 
+  const compareCandidates = () => {
+    const a = positionAnalysis?.variations?.find((line) => String(line.multipv) === candidateA);
+    const b = positionAnalysis?.variations?.find((line) => String(line.multipv) === candidateB);
+    if (!a || !b || a === b) return;
+    void askCoach(`Compare the chess candidate moves ${a.bestMove} and ${b.bestMove}. Explain their strategic differences, concrete lines, and which is safer or stronger. Use the supplied engine evaluations and variations as evidence.`, { candidateComparison: [a, b] });
+  };
+
+  const createPuzzle = () => {
+    if (!positionAnalysis?.bestMoveUci) return;
+    const solutionBoard = new Chess(game.fen());
+    const move = solutionBoard.move({ from: positionAnalysis.bestMoveUci.slice(0, 2), to: positionAnalysis.bestMoveUci.slice(2, 4), ...(positionAnalysis.bestMoveUci[4] ? { promotion: positionAnalysis.bestMoveUci[4] } : {}) });
+    if (!move) return setError("Stockfish did not return a legal puzzle move for this position.");
+    setPuzzle({ fen: game.fen(), bestMoveUci: positionAnalysis.bestMoveUci, bestMove: move.san, principalVariation: positionAnalysis.principalVariation, evaluationCp: positionAnalysis.evaluationCp, mateIn: positionAnalysis.mateIn, depth: positionAnalysis.depth });
+    setPuzzleFen(game.fen()); setPuzzleSolved(false); setPuzzleStatus("Find Stockfish’s top move for the side to move.");
+  };
+
+  const playPuzzleMove = (from, to) => {
+    if (!puzzle || puzzleSolved) return false;
+    const attempt = new Chess(puzzleFen);
+    let move;
+    try { move = attempt.move({ from, to, promotion: "q" }); } catch { return false; }
+    if (!move) return false;
+    const uci = `${move.from}${move.to}${move.promotion || ""}`;
+    if (uci !== puzzle.bestMoveUci) {
+      setPuzzleStatus(`Stockfish’s top move at depth ${puzzle.depth} is ${puzzle.bestMove}. Try another move.`);
+      return false;
+    }
+    setPuzzleFen(attempt.fen()); setPuzzleSolved(true);
+    setPuzzleStatus(`Solved: ${move.san} is Stockfish’s top move at depth ${puzzle.depth}. Evaluation: ${fmtScore(puzzle.evaluationCp, puzzle.mateIn)}. Principal variation: ${puzzle.principalVariation?.join(" ") || "not returned"}`);
+    return true;
+  };
+
+  const revealPuzzleSolution = () => {
+    if (!puzzle) return;
+    const answer = new Chess(puzzle.fen);
+    answer.move({ from: puzzle.bestMoveUci.slice(0, 2), to: puzzle.bestMoveUci.slice(2, 4), ...(puzzle.bestMoveUci[4] ? { promotion: puzzle.bestMoveUci[4] } : {}) });
+    setPuzzleFen(answer.fen()); setPuzzleSolved(true);
+    setPuzzleStatus(`Solution: ${puzzle.bestMove} is Stockfish’s top move at depth ${puzzle.depth}. Evaluation: ${fmtScore(puzzle.evaluationCp, puzzle.mateIn)}. Principal variation: ${puzzle.principalVariation?.join(" ") || "not returned"}`);
+  };
+
+  const changeBoardTheme = (theme) => {
+    setBoardTheme(theme); localStorage.setItem("chessmind-board-theme", theme);
+  };
+
   const reset = startNewGame;
 
   const evalCp = positionAnalysis?.evaluationCp;
+  const boardColors = getBoardTheme(boardTheme);
+  const tacticalAlerts = useMemo(() => findTacticalMotifs(game.fen()), [game]);
+  const engineMateThreat = positionAnalysis?.mateIn != null && Math.sign(positionAnalysis.mateIn) === (game.turn() === "w" ? 1 : -1)
+    ? { title: "Forced mate threat", detail: `Stockfish sees mate in ${Math.abs(positionAnalysis.mateIn)} for the side to move at the current search depth.` }
+    : null;
   const evalPct = evalCp == null ? 50 : 50 + 48 * Math.tanh(evalCp / 450);
   const turnLabel = game.turn() === "w" ? "White to move" : "Black to move";
   const startsBlack = new Chess(initialFen).turn() === "b";
@@ -387,6 +451,7 @@ export default function PlayPage() {
               <button onClick={() => navigateTo(moveHistory.length)} disabled={cursor >= moveHistory.length || aiThinking} aria-label="Go to latest move" className="rounded-lg border border-white/10 px-2.5 py-2 text-xs text-[#aab7b0] hover:bg-white/[.06] disabled:opacity-35">▶|</button>
               <button onClick={restartGame} disabled={aiThinking} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-[#aab7b0] hover:bg-white/[.06] disabled:opacity-35">Restart</button>
               <button onClick={() => setOrientation((side) => side === "white" ? "black" : "white")} className="rounded-lg border border-white/10 px-3 py-2 text-xs text-[#aab7b0] hover:bg-white/[.06]">Flip board</button>
+              <label className="flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-xs text-[#aab7b0]">Board theme<select aria-label="Board theme" value={boardTheme} onChange={(event) => changeBoardTheme(event.target.value)} className="bg-transparent text-[#f0d0ae] outline-none"><option className="bg-[#211e1d]" value="wood">Warm wood</option><option className="bg-[#111a18]" value="classic">Classic green</option></select></label>
               <span className="mx-1 hidden h-5 w-px bg-white/10 sm:block" />
               <input ref={pgnInput} type="file" accept=".pgn,application/x-chess-pgn,text/plain" className="hidden" onChange={onPgnFile} />
               <button onClick={() => pgnInput.current?.click()} disabled={pgnLoading || aiThinking} className="rounded-lg border border-emerald-300/20 bg-emerald-300/[.06] px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-300/[.12] disabled:opacity-40">{pgnLoading ? "Loading PGN…" : "Upload PGN"}</button>
@@ -395,8 +460,8 @@ export default function PlayPage() {
             <div className="grid gap-0 lg:grid-cols-[54px_minmax(0,1fr)]">
               <div className="hidden items-center justify-center py-6 lg:flex"><div className="relative h-full min-h-[360px] w-3 overflow-hidden rounded-full bg-[#dce2dd] shadow-inner"><div className="absolute bottom-0 w-full bg-[#38bd8b] transition-[height] duration-500" style={{height:`${evalPct}%`}}/><span className="absolute -bottom-6 left-1/2 -translate-x-1/2 text-[9px] text-[#80918b]">W</span><span className="absolute -top-5 left-1/2 -translate-x-1/2 text-[9px] text-[#80918b]">B</span></div></div>
               <div className="min-w-0 p-4 sm:p-6">
-                <div ref={boardWrap} className="mx-auto w-full max-w-[520px] overflow-hidden rounded-xl shadow-[0_18px_55px_rgba(0,0,0,.4)]">
-                  <Chessboard position={game.fen()} boardWidth={boardWidth} boardOrientation={orientation} arePiecesDraggable={!aiThinking} onPieceDrop={onDrop} onSquareClick={onSquareClick} customArrows={arrows} customSquareStyles={squareStyles} customDarkSquareStyle={{backgroundColor:"#54786c"}} customLightSquareStyle={{backgroundColor:"#dce7d8"}} customBoardStyle={{borderRadius:"10px"}} animationDuration={180} />
+                <div ref={boardWrap} className={`mx-auto w-full max-w-[520px] overflow-hidden rounded-[3px] p-1 shadow-[0_18px_55px_rgba(0,0,0,.4)] ${boardTheme === "wood" ? "bg-[#211e1d]" : "bg-[#111a18]"}`}>
+                  <Chessboard position={game.fen()} boardWidth={boardWidth} boardOrientation={orientation} arePiecesDraggable={!aiThinking} onPieceDrop={onDrop} onSquareClick={onSquareClick} customArrows={arrows} customSquareStyles={squareStyles} customDarkSquareStyle={boardColors.dark} customLightSquareStyle={boardColors.light} customBoardStyle={{borderRadius:"2px"}} animationDuration={180} />
                 </div>
                 <div className="mx-auto mt-4 flex max-w-[520px] items-center justify-between gap-3 text-xs">
                   <span className="text-[#8d9a94]">{game.isCheck() ? "Check" : turnLabel}</span>
@@ -420,8 +485,14 @@ export default function PlayPage() {
                 {(positionAnalysis?.variations || []).slice(0,3).map((line,index)=><div key={line.multipv} className="mb-2 flex items-center gap-3 rounded-xl bg-white/[.035] px-3 py-2.5"><span className="h-2 w-2 rounded-full" style={{backgroundColor:["#f8c14e","#42c9a0","#7c9cff"][index]}}/><span className="w-5 text-xs text-[#74827c]">{line.multipv}.</span><span className="min-w-12 text-sm font-semibold">{line.bestMove || "—"}</span><span className="truncate text-xs text-[#85928c]">{(line.principalVariation || []).slice(0,5).join(" ")}</span><span className="ml-auto text-xs tabular-nums text-[#c5d0c9]">{fmtScore(line.evaluationCp,line.mateIn)}</span></div>)}
                 {!positionAnalysis && <p className="rounded-xl bg-white/[.035] px-3 py-4 text-xs text-[#7f8d86]">{positionLoading ? "Stockfish is calculating real candidate lines…" : "Make a move or load a FEN to see engine lines."}</p>}
                 <div className="mt-3 flex items-center gap-2 text-[10px] text-[#78867f]"><span className="text-amber-300">↗</span>Best line <span className="text-emerald-300">↗</span>Alternative 2 <span className="text-indigo-300">↗</span>Alternative 3 · arrows on board</div>
+                <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-white/[.06] p-3"><span className="mr-auto text-xs font-medium">Compare candidates</span><select aria-label="First candidate" value={candidateA} onChange={(event) => setCandidateA(event.target.value)} className="rounded-lg bg-[#18211e] px-2 py-2 text-xs">{(positionAnalysis?.variations || []).map((line) => <option key={line.multipv} value={String(line.multipv)}>{line.multipv}. {line.bestMove}</option>)}</select><span className="text-xs text-[#778780]">vs</span><select aria-label="Second candidate" value={candidateB} onChange={(event) => setCandidateB(event.target.value)} className="rounded-lg bg-[#18211e] px-2 py-2 text-xs">{(positionAnalysis?.variations || []).map((line) => <option key={line.multipv} value={String(line.multipv)}>{line.multipv}. {line.bestMove}</option>)}</select><button onClick={compareCandidates} disabled={agentLoading || (positionAnalysis?.variations?.length ?? 0) < 2 || candidateA === candidateB} className="rounded-lg border border-sky-300/20 px-3 py-2 text-xs text-sky-100 disabled:opacity-40">Explain the difference</button></div>
+                <button onClick={createPuzzle} disabled={!positionAnalysis?.bestMoveUci || positionLoading} className="mt-3 w-full rounded-xl border border-amber-300/20 bg-amber-300/[.06] px-3 py-2.5 text-xs text-amber-100 hover:bg-amber-300/[.1] disabled:opacity-40">Turn this position into a puzzle</button>
               </div>
             </section>
+
+            <section className="rounded-[26px] border border-amber-200/10 bg-[#171714] p-5 shadow-[0_18px_55px_rgba(0,0,0,.16)] sm:p-6"><div className="flex items-center justify-between"><div><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-amber-200/70">Threat radar</p><h2 className="mt-1 text-lg font-medium">Tactical motifs</h2></div><span className="text-xs text-[#9c968a]">{tacticalAlerts.length + (engineMateThreat ? 1 : 0)} found</span></div><p className="mt-1 text-[10px] text-[#9c968a]">Patterns are candidate alerts; Stockfish lines show the calculated continuation.</p>{[...tacticalAlerts, ...(engineMateThreat ? [engineMateThreat] : [])].length ? <div className="mt-3 space-y-2">{[...tacticalAlerts, ...(engineMateThreat ? [engineMateThreat] : [])].map((alert) => <div key={`${alert.title}-${alert.detail}`} className="rounded-xl border border-amber-100/[.08] bg-amber-100/[.035] p-3"><div className="text-xs font-medium text-amber-100">{alert.title}</div><p className="mt-1 text-[11px] leading-relaxed text-[#cbc4b6]">{alert.detail}</p></div>)}</div> : <p className="mt-3 rounded-xl bg-white/[.035] p-3 text-xs text-[#a49e93]">No obvious skewer, discovered attack, fork, pin or immediate mate was found for the side to move.</p>}</section>
+
+            {puzzle&&<section className="rounded-[26px] border border-emerald-200/15 bg-[#101816] p-5 shadow-[0_18px_55px_rgba(0,0,0,.16)] sm:p-6"><div className="flex items-start justify-between gap-3"><div><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-emerald-200/70">Position puzzle</p><h2 className="mt-1 text-lg font-medium">Find the engine’s top move</h2><p className="mt-1 text-[10px] text-[#82918a]">One move generated from this position’s actual Stockfish analysis.</p></div><button onClick={() => setPuzzle(null)} className="text-xs text-[#9aa79f]">Close</button></div><div className="mt-4 mx-auto max-w-[300px] rounded-[3px] bg-[#211e1d] p-1"><Chessboard position={puzzleFen || puzzle.fen} boardWidth={280} arePiecesDraggable={!puzzleSolved} onPieceDrop={playPuzzleMove} customDarkSquareStyle={boardColors.dark} customLightSquareStyle={boardColors.light} customBoardStyle={{ borderRadius: "2px" }} /></div><p role="status" className={`mt-3 rounded-xl p-3 text-xs ${puzzleSolved ? "bg-emerald-300/[.08] text-emerald-100" : "bg-white/[.035] text-[#c3cec7]"}`}>{puzzleStatus}</p>{puzzleSolved&&<button onClick={() => void askCoach(`Explain why ${puzzle.bestMove} is Stockfish's top move in this puzzle position. Explain the tactic and continue through the verified principal variation.`, { puzzle: { fen: puzzle.fen, bestMove: puzzle.bestMove, evaluationCp: puzzle.evaluationCp, mateIn: puzzle.mateIn, principalVariation: puzzle.principalVariation } })} disabled={agentLoading} className="mt-3 w-full rounded-xl border border-sky-300/20 px-3 py-2.5 text-xs text-sky-100 disabled:opacity-40">Ask the coach to explain the solution</button>}<button onClick={revealPuzzleSolution} disabled={puzzleSolved} className="mt-3 w-full text-xs text-[#9ba79f] underline disabled:opacity-40">Reveal solution</button></section>}
 
             <section className="rounded-[26px] border border-white/[.09] bg-[#111a18] p-5 shadow-[0_18px_55px_rgba(0,0,0,.16)] sm:p-6">
               <div className="mb-4 flex items-center justify-between"><div><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-[#83938c]">Game notation</p><h2 className="mt-1 text-lg font-medium">Move history</h2></div><span className="rounded-lg bg-white/[.05] px-2 py-1 text-[10px] tabular-nums text-[#84918b]">{cursor} / {moveHistory.length} plies</span></div>
@@ -442,7 +513,7 @@ export default function PlayPage() {
               <div className="mt-3 flex gap-2"><button onClick={analyzeFen} disabled={positionLoading} className="flex-1 rounded-xl bg-[#45c994] px-4 py-3 text-sm font-semibold text-[#092018] transition hover:bg-[#63d9aa] disabled:cursor-wait disabled:opacity-60">{positionLoading ? "Analyzing position…" : "Analyze position  ↗"}</button><button onClick={()=>setFenText(game.fen())} className="rounded-xl border border-white/10 px-3 text-xs text-[#9ba8a1] transition hover:bg-white/[.06]">Current</button></div>
             </section>
 
-            <div className="rounded-[26px] border border-white/[.09] bg-[#111a18] p-5 sm:p-6"><div className="mb-4 flex items-center justify-between"><div><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-[#83938c]">Your second opinion</p><h2 className="mt-1 text-lg font-medium">AI chess coach</h2></div><span className="text-lg">✦</span></div><p className="mb-4 text-xs leading-relaxed text-[#85928c]">Ask the ChessMind agent to combine engine analysis and opening knowledge into a practical plan.</p><button onClick={askAgentAboutPosition} disabled={agentLoading} className="w-full rounded-xl border border-emerald-300/25 bg-emerald-300/[.08] px-4 py-3 text-sm font-medium text-emerald-100 transition hover:bg-emerald-300/[.14] disabled:opacity-50">{agentLoading ? "Coach is reviewing…" : "Explain this position"}</button>{agentResult&&<div className="mt-4"><AgentTracePanel result={agentResult} loading={agentLoading}/></div>}</div>
+            <div className="rounded-[26px] border border-white/[.09] bg-[#111a18] p-5 sm:p-6"><div className="mb-3 flex items-center justify-between"><div><p className="text-[11px] font-semibold uppercase tracking-[.2em] text-[#83938c]">Your second opinion</p><h2 className="mt-1 text-lg font-medium">AI chess coach</h2></div><span className="text-lg">✦</span></div><p className="mb-3 text-xs leading-relaxed text-[#85928c]">Ask about this position in your own words. The coach receives the FEN, recent moves, and available Stockfish lines.</p><textarea value={coachQuestion} onChange={(event) => setCoachQuestion(event.target.value)} maxLength={1000} rows={3} aria-label="Ask the AI chess coach about this position" placeholder="Why is this move bad? What is my opponent threatening?" className="w-full resize-y rounded-xl border border-white/[.09] bg-[#0b1111] p-3 text-xs leading-relaxed text-[#d4ded7] outline-none focus:border-emerald-300/40"/><button onClick={askAgentAboutPosition} disabled={agentLoading || !coachQuestion.trim()} className="mt-2 w-full rounded-xl border border-emerald-300/25 bg-emerald-300/[.08] px-4 py-3 text-sm font-medium text-emerald-100 transition hover:bg-emerald-300/[.14] disabled:opacity-50">{agentLoading ? "Coach is reviewing…" : "Ask about this position"}</button><div className="mt-3 grid grid-cols-1 gap-2"><button onClick={() => void askCoach("What is the opponent threatening in this position? Identify concrete threats from the supplied FEN and engine lines.")} disabled={agentLoading} className="rounded-lg bg-white/[.035] px-3 py-2 text-left text-[11px] text-[#c6d0ca] hover:bg-white/[.07] disabled:opacity-40">Explain the opponent’s threats</button><button onClick={() => void askCoach("Explain why the latest move was bad or strong. Compare it to Stockfish’s top continuation and give a better alternative.")} disabled={agentLoading || !moveHistory.length} className="rounded-lg bg-white/[.035] px-3 py-2 text-left text-[11px] text-[#c6d0ca] hover:bg-white/[.07] disabled:opacity-40">Why was my last move good or bad?</button><button onClick={() => void askCoach("Explain why this position is winning, equal, or losing for each side. Ground the explanation in Stockfish's score and variations.")} disabled={agentLoading} className="rounded-lg bg-white/[.035] px-3 py-2 text-left text-[11px] text-[#c6d0ca] hover:bg-white/[.07] disabled:opacity-40">Why is this position winning or losing?</button></div><button onClick={() => void askCoach("Create a personalized chess training plan from my recent games and repeated mistakes. Return three focused exercises, their goals, and a practical weekly schedule. Use my saved performance history and this position if useful.", { recentMoves: moveHistory.slice(-40).map((move) => move.san), currentEvaluation: positionAnalysis ? { evaluationCp: positionAnalysis.evaluationCp, mateIn: positionAnalysis.mateIn, bestMove: positionAnalysis.bestMove } : null })} disabled={agentLoading} className="mt-3 w-full rounded-xl border border-sky-300/20 bg-sky-300/[.05] px-4 py-2.5 text-xs text-sky-100 disabled:opacity-50">Generate my training plan</button>{agentResult&&<div className="mt-4"><AgentTracePanel result={agentResult} loading={agentLoading}/></div>}</div>
           </aside>
         </div>
         {error&&<div role="alert" className="mt-5 rounded-2xl border border-rose-400/20 bg-rose-400/[.08] px-4 py-3 text-sm text-rose-200">{error}</div>}

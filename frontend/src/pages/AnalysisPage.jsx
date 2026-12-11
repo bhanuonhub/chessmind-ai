@@ -1,6 +1,8 @@
-import { Component, useRef, useState } from "react";
+import { Component, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { Chessboard } from "react-chessboard";
+import { findTacticalMotifs } from "../utils/tacticalMotifs";
+import { getBoardTheme } from "../utils/boardThemes";
 import api from "../api/client";
 import AgentTracePanel from "../components/AgentTracePanel";
 import { getApiErrorMessage } from "../api/errors";
@@ -16,57 +18,6 @@ const classificationStyle = {
   Inaccuracy: "border-sky-300/20 bg-sky-300/10 text-sky-100",
   Good: "border-emerald-300/20 bg-emerald-300/10 text-emerald-100",
 };
-
-const pieceValue = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
-function findTacticalMotifs(fen) {
-  const chess = new Chess(fen);
-  const turn = chess.turn();
-  const enemy = turn === "w" ? "b" : "w";
-  const pieces = [];
-  for (const rank of "87654321") for (const file of "abcdefgh") {
-    const square = `${file}${rank}`;
-    const piece = chess.get(square);
-    if (piece) pieces.push({ square, ...piece });
-  }
-  const alerts = [];
-  const threatened = pieces.filter((piece) => piece.color === enemy && piece.type !== "k" && chess.isAttacked(piece.square, turn));
-  const hanging = threatened.filter((piece) => chess.attackers(piece.square, enemy).length < chess.attackers(piece.square, turn).length || chess.attackers(piece.square, enemy).length === 0);
-  if (hanging.length) alerts.push({ title: "Loose or attacked pieces", detail: `${hanging.map((piece) => `${piece.type.toUpperCase()} on ${piece.square}`).join(", ")} ${hanging.length === 1 ? "is" : "are"} attacked with fewer defenders. Check the exchange before capturing.` });
-
-  for (const candidate of chess.moves({ verbose: true })) {
-    const after = new Chess(fen);
-    after.move({ from: candidate.from, to: candidate.to, ...(candidate.promotion ? { promotion: candidate.promotion } : {}) });
-    const movedPiece = after.get(candidate.to);
-    if (!movedPiece || movedPiece.type === "k") continue;
-    const forked = pieces.filter((piece) => piece.color === enemy && piece.type !== "k" && piece.square !== candidate.to && pieceValue[piece.type] > pieceValue[movedPiece.type] && after.isAttacked(piece.square, turn) && after.attackers(piece.square, turn).includes(candidate.to));
-    if (forked.length >= 2) {
-      alerts.push({ title: "Fork opportunity", detail: `${candidate.san} attacks ${forked.map((piece) => `${piece.type.toUpperCase()} on ${piece.square}`).join(" and ")}.` });
-      break;
-    }
-  }
-
-  const king = pieces.find((piece) => piece.color === turn && piece.type === "k");
-  if (king) {
-    const kf = king.square.charCodeAt(0), kr = Number(king.square[1]);
-    const directions = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
-    for (const [df, dr] of directions) {
-      let f = kf + df, r = kr + dr, blocker = null;
-      while (f >= 97 && f <= 104 && r >= 1 && r <= 8) {
-        const square = `${String.fromCharCode(f)}${r}`;
-        const piece = chess.get(square);
-        if (piece) {
-          if (!blocker && piece.color === turn) blocker = { square, piece };
-          else if (blocker && piece.color === enemy && (piece.type === "q" || (df === 0 || dr === 0) && piece.type === "r" || Math.abs(df) === Math.abs(dr) && piece.type === "b")) {
-            alerts.push({ title: "Pinned piece", detail: `${blocker.piece.type.toUpperCase()} on ${blocker.square} is pinned to the king by a ${piece.type.toUpperCase()} on ${square}.` });
-            break;
-          } else break;
-        }
-        f += df; r += dr;
-      }
-    }
-  }
-  return alerts;
-}
 
 function EvaluationGraph({ points, selectedPly, onSelect }) {
   if (!points?.length) return null;
@@ -144,6 +95,7 @@ function AnalysisPageContent() {
   const [openingError, setOpeningError] = useState("");
   const [openingPreviewFen, setOpeningPreviewFen] = useState("");
   const [repertoire, setRepertoire] = useState(() => { try { return JSON.parse(localStorage.getItem("chessmind-repertoire") || "[]"); } catch { return []; } });
+  const [boardTheme] = useState(() => localStorage.getItem("chessmind-board-theme") || "wood");
   const fileInput = useRef(null);
 
   const runAnalysis = async () => {
@@ -186,7 +138,14 @@ function AnalysisPageContent() {
   const moveAtSelectedPly = analysis?.moveAnalysis.find((move) => move.ply === selectedPly);
   const selectedMovePosition = selectedPly === 0 ? analysis?.moveAnalysis[0]?.fenBefore : moveAtSelectedPly?.fen;
   const boardFen = openingPreviewFen || selectedMovePosition;
-  const tacticalAlerts = boardFen ? findTacticalMotifs(boardFen) : [];
+  const tacticalAlerts = useMemo(() => boardFen ? findTacticalMotifs(boardFen) : [], [boardFen]);
+  const boardColors = getBoardTheme(boardTheme);
+  const selectedGraphPoint = graphPoints?.find((point) => point.ply === selectedPly);
+  const sideToMove = boardFen ? new Chess(boardFen).turn() : "w";
+  const mateThreat = selectedGraphPoint?.mateIn != null && Math.sign(selectedGraphPoint.mateIn) === (sideToMove === "w" ? 1 : -1)
+    ? [{ title: "Forced mate threat", detail: `Stockfish sees mate in ${Math.abs(selectedGraphPoint.mateIn)} for the side to move at this analyzed position.` }]
+    : [];
+  const positionAlerts = [...tacticalAlerts, ...mateThreat];
   const exploreOpening = async () => {
     if (!boardFen) return;
     setOpeningLoading(true); setOpeningError(""); setOpening(null); setOpeningPreviewFen("");
@@ -242,9 +201,9 @@ function AnalysisPageContent() {
                 <EvaluationGraph points={graphPoints} selectedPly={selectedPly} onSelect={(ply) => { setSelectedPly(ply); setOpeningPreviewFen(""); setOpening(null); }}/>
                 {moveAtSelectedPly&&<div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300/15 bg-amber-300/[.04] px-3 py-2 text-xs text-[#c8d3cc]"><span className="text-amber-200">Graph selection: ply {moveAtSelectedPly.ply} · {moveAtSelectedPly.color === "w" ? "White" : "Black"} {moveAtSelectedPly.move}</span><span>Eval {formatEval(moveAtSelectedPly.evaluationCp, moveAtSelectedPly.mateIn)}</span><button className="ml-auto text-emerald-200 underline" onClick={() => document.getElementById(`review-move-${selectedPly}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}>Review move</button></div>}
                 {boardFen&&<div className="mt-4 grid gap-4 lg:grid-cols-[minmax(260px,.85fr)_minmax(0,1.15fr)]">
-                  <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-3"><div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">Position preview</h3><span className="font-mono text-[10px] text-[#82918a]">{new Chess(boardFen).turn() === "w" ? "White" : "Black"} to move</span></div><div className="mx-auto max-w-[420px]"><Chessboard position={boardFen} boardWidth={360} arePiecesDraggable={false} customDarkSquareStyle={{ backgroundColor: "#54786c" }} customLightSquareStyle={{ backgroundColor: "#dce7d8" }} customBoardStyle={{ borderRadius: "10px" }} /></div><button onClick={exploreOpening} disabled={openingLoading} className="mt-3 w-full rounded-xl border border-emerald-300/20 bg-emerald-300/[.06] px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-300/[.12] disabled:opacity-50">{openingLoading ? "Checking Lichess database…" : "Recognize opening & explore ↗"}</button><p className="mt-2 break-all font-mono text-[9px] text-[#718078]">{boardFen}</p></section>
+                  <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-3"><div className="mb-2 flex items-center justify-between"><h3 className="text-sm font-medium">Position preview</h3><span className="font-mono text-[10px] text-[#82918a]">{new Chess(boardFen).turn() === "w" ? "White" : "Black"} to move</span></div><div className="mx-auto max-w-[420px] rounded-[3px] bg-[#211e1d] p-1"><Chessboard position={boardFen} boardWidth={352} arePiecesDraggable={false} customDarkSquareStyle={boardColors.dark} customLightSquareStyle={boardColors.light} customBoardStyle={{ borderRadius: "2px" }} /></div><button onClick={exploreOpening} disabled={openingLoading} className="mt-3 w-full rounded-xl border border-emerald-300/20 bg-emerald-300/[.06] px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-300/[.12] disabled:opacity-50">{openingLoading ? "Checking Lichess database…" : "Recognize opening & explore ↗"}</button><p className="mt-2 break-all font-mono text-[9px] text-[#718078]">{boardFen}</p></section>
                   <div className="space-y-3">
-                    <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-4"><div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-medium">Tactical scan</h3><p className="mt-1 text-[10px] text-[#82918a]">Attack map and legal move patterns · verify exchanges yourself.</p></div><span className="text-[10px] text-[#738078]">{tacticalAlerts.length} alert{tacticalAlerts.length === 1 ? "" : "s"}</span></div>{tacticalAlerts.length ? <div className="mt-3 space-y-2">{tacticalAlerts.map((alert) => <div key={alert.title} className="rounded-xl border border-amber-300/10 bg-amber-300/[.045] p-3"><div className="text-xs font-medium text-amber-100">{alert.title}</div><p className="mt-1 text-[11px] text-[#c2cec7]">{alert.detail}</p></div>)}</div> : <p className="mt-3 rounded-xl bg-white/[.035] p-3 text-xs text-[#98a69e]">No obvious hanging pieces, forks or absolute pins were found.</p>}</section>
+                    <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-4"><div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-medium">Tactical scan</h3><p className="mt-1 text-[10px] text-[#82918a]">Legal move and attack map motifs · verify exchanges yourself.</p></div><span className="text-[10px] text-[#738078]">{positionAlerts.length} alert{positionAlerts.length === 1 ? "" : "s"}</span></div>{positionAlerts.length ? <div className="mt-3 space-y-2">{positionAlerts.map((alert) => <div key={`${alert.title}-${alert.detail}`} className="rounded-xl border border-amber-300/10 bg-amber-300/[.045] p-3"><div className="text-xs font-medium text-amber-100">{alert.title}</div><p className="mt-1 text-[11px] text-[#c2cec7]">{alert.detail}</p></div>)}</div> : <p className="mt-3 rounded-xl bg-white/[.035] p-3 text-xs text-[#98a69e]">No obvious loose pieces, forks, pins, skewers, discovered attacks or mate threats were detected.</p>}</section>
                     <section className="rounded-2xl border border-white/[.08] bg-[#0b1111] p-4"><div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-medium">Opening explorer</h3><p className="mt-1 text-[10px] text-[#82918a]">Master game statistics from the Lichess Opening Explorer.</p></div>{opening&&<button onClick={saveOpeningToRepertoire} className="rounded-lg border border-emerald-300/20 px-2.5 py-1.5 text-[10px] text-emerald-100">Save to repertoire</button>}</div>{openingError&&<p role="alert" className="mt-3 text-xs text-rose-200">{openingError}</p>}{opening&&<><div className="mt-3 flex items-baseline gap-2"><strong className="text-sm text-emerald-100">{opening.openingName}</strong><span className="font-mono text-[10px] text-[#82918a]">{opening.eco}</span></div><p className="mt-1 text-[10px] text-[#9aa79f]">{opening.totalGames.toLocaleString()} master games · White {opening.whiteWinRatePct}% · Draw {opening.drawRatePct}% · Black {opening.blackWinRatePct}%</p>{opening.topContinuations.length>0&&<div className="mt-3 space-y-1">{opening.topContinuations.map((line) => <button key={line.san} onClick={() => previewContinuation(line.san)} className="flex w-full items-center justify-between rounded-lg bg-white/[.035] px-3 py-2 text-left text-[11px] hover:bg-white/[.07]"><span className="font-mono text-emerald-100">{line.san}</span><span className="text-[#96a49c]">{line.games.toLocaleString()} games · W/D/L {line.whiteWins}/{line.draws}/{line.blackWins}</span></button>)}</div>}</>}</section>
                   </div>
                 </div>}
