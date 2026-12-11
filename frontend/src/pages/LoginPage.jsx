@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import api from "../api/client";
+import { getApiErrorMessage } from "../api/errors";
 
 export default function LoginPage({ onLogin }) {
   const [isRegister, setIsRegister] = useState(false);
@@ -26,7 +27,7 @@ export default function LoginPage({ onLogin }) {
       onLogin(data.user);
       navigate("/play");
     } catch (err) {
-      setError(err.response?.data?.error || "Authentication failed");
+      setError(getApiErrorMessage(err, "Authentication failed. Check your details and try again."));
     }
   };
 

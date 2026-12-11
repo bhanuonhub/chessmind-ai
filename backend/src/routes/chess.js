@@ -3,24 +3,43 @@ import { z } from "zod";
 import { Chess } from "chess.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { query } from "../config/db.js";
-import { findBestMoveMinimax, runStockfishEvaluation } from "../tools/chessTools.js";
+import { EvalInputSchema, runStockfishEvaluation } from "../tools/chessTools.js";
+import { analyzeGamePgn } from "../services/gameAnalysis.js";
+import { fenSchema, pgnSchema, validationErrorResponse } from "../validation/chessInputs.js";
 
 const router = express.Router();
 
 const moveSchema = z.object({
-  fen: z.string().min(10),
+  fen: fenSchema,
   difficulty: z.enum(["easy", "medium", "hard"]).default("medium"),
 });
 
 const analyzePgnSchema = z.object({
   title: z.string().min(1).max(100).default("Uploaded PGN Game"),
-  pgn: z.string().min(5),
+  pgn: pgnSchema,
   saveToDb: z.boolean().default(true),
+  maxPlies: z.number().int().min(1).max(160).default(120),
+});
+
+router.post("/analyze-position", authenticateToken, async (req, res) => {
+  const parsed = EvalInputSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
+
+  try {
+    const result = await runStockfishEvaluation(parsed.data);
+    return res.json(result);
+  } catch (err) {
+    return res.status(503).json({
+      error: "Stockfish is temporarily unavailable",
+      code: err.code || "ENGINE_UNAVAILABLE",
+      message: err.message,
+    });
+  }
 });
 
 router.post("/ai-move", authenticateToken, async (req, res) => {
   const parsed = moveSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
 
   const { fen, difficulty } = parsed.data;
   try {
@@ -42,97 +61,45 @@ router.post("/ai-move", authenticateToken, async (req, res) => {
       });
     }
 
-    if (difficulty === "hard") {
-      const sf = await runStockfishEvaluation({ fen });
-      const bestMoveUci = sf.bestMove;
-      const evalCp = sf.evaluationCp ?? 0;
-      if (bestMoveUci && bestMoveUci.length >= 4) {
-        const applied = chess.move({
-          from: bestMoveUci.slice(0, 2),
-          to: bestMoveUci.slice(2, 4),
-          promotion: bestMoveUci[4] || "q",
-        });
-        if (applied) {
-          return res.json({
-            move: applied.san,
-            from: applied.from,
-            to: applied.to,
-            fen: chess.fen(),
-            evalCp,
-            source: sf.source,
-          });
-        }
-      }
+    const depth = difficulty === "hard" ? 14 : 9;
+    const sf = await runStockfishEvaluation({ fen, depth, multiPv: difficulty === "hard" ? 3 : 1 });
+    if (!sf.bestMoveUci) {
+      return res.status(409).json({ error: "No legal move is available in this position", code: "GAME_OVER" });
     }
-
-    const depth = difficulty === "hard" ? 3 : 2;
-    const local = findBestMoveMinimax(fen, depth);
-    const applied = chess.move(local.bestMove);
-    res.json({
+    const applied = chess.move({
+      from: sf.bestMoveUci.slice(0, 2),
+      to: sf.bestMoveUci.slice(2, 4),
+      ...(sf.bestMoveUci[4] ? { promotion: sf.bestMoveUci[4] } : {}),
+    });
+    if (!applied) throw new Error("Stockfish returned a move that is not legal in the current position");
+    return res.json({
       move: applied.san,
       from: applied.from,
       to: applied.to,
       fen: chess.fen(),
-      evalCp: local.evalCp,
-      source: "ChessMind Minimax Engine",
+      evaluationCp: sf.evaluationCp,
+      mateIn: sf.mateIn,
+      evaluationPerspective: sf.evaluationPerspective,
+      source: sf.source,
+      depth: sf.depth,
     });
   } catch (err) {
-    res.status(400).json({ error: "Invalid FEN or move error", message: err.message });
+    res.status(503).json({
+      error: "Stockfish is temporarily unavailable",
+      code: err.code || "ENGINE_UNAVAILABLE",
+      message: err.message,
+    });
   }
 });
 
 router.post("/analyze-pgn", authenticateToken, async (req, res) => {
   const parsed = analyzePgnSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  if (!parsed.success) return res.status(400).json(validationErrorResponse(parsed.error));
 
-  const { title, pgn, saveToDb } = parsed.data;
+  const { title, pgn, saveToDb, maxPlies } = parsed.data;
   try {
-    const chess = new Chess();
-    chess.loadPgn(pgn);
-    const history = chess.history({ verbose: true });
-    if (history.length === 0) {
-      return res.status(400).json({ error: "No valid moves found in PGN" });
-    }
-
-    const replay = new Chess();
-    let prevEval = 0;
-    let blunders = 0;
-    let mistakes = 0;
-    let inaccuracies = 0;
-    const moveAnalysis = [];
-
-    const limit = Math.min(history.length, 40);
-    for (let i = 0; i < limit; i++) {
-      const m = history[i];
-      const beforeBest = findBestMoveMinimax(replay.fen(), 1);
-      replay.move(m.san);
-      const afterEval = findBestMoveMinimax(replay.fen(), 1).evalCp;
-
-      const evalDiff = m.color === "w" ? prevEval - afterEval : afterEval - prevEval;
-      let classification = "Good";
-      if (evalDiff >= 250) {
-        classification = "Blunder";
-        blunders++;
-      } else if (evalDiff >= 120) {
-        classification = "Mistake";
-        mistakes++;
-      } else if (evalDiff >= 60) {
-        classification = "Inaccuracy";
-        inaccuracies++;
-      }
-
-      moveAnalysis.push({
-        ply: i + 1,
-        move: m.san,
-        color: m.color,
-        fen: replay.fen(),
-        evalCp: afterEval,
-        bestAlternative: beforeBest.bestMove,
-        classification,
-      });
-
-      prevEval = afterEval;
-    }
+    const { summary, moveAnalysis } = await analyzeGamePgn({ pgn, maxPlies });
+    const { blunders, mistakes, inaccuracies } = summary;
 
     let savedGame = null;
     if (saveToDb) {
@@ -146,19 +113,24 @@ router.post("/analyze-pgn", authenticateToken, async (req, res) => {
           blunders,
           mistakes,
           inaccuracies,
-          JSON.stringify({ totalPlies: history.length, analyzedPlies: limit }),
+          JSON.stringify(summary),
         ]
       );
       savedGame = dbRes.rows[0];
     }
 
     res.json({
-      summary: { totalMoves: history.length, blunders, mistakes, inaccuracies },
+      summary,
       moveAnalysis,
       savedGame,
     });
   } catch (err) {
-    res.status(400).json({ error: "Failed to parse PGN", message: err.message });
+    const engineUnavailable = err.code?.startsWith("STOCKFISH_") || /Stockfish/.test(err.message);
+    res.status(engineUnavailable ? 503 : 500).json({
+      error: engineUnavailable ? "Stockfish analysis is temporarily unavailable" : "Unable to analyze game",
+      code: err.code || (engineUnavailable ? "ENGINE_UNAVAILABLE" : "ANALYSIS_FAILED"),
+      message: err.message,
+    });
   }
 });
 

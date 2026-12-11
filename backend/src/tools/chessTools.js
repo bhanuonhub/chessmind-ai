@@ -1,7 +1,15 @@
 import { z } from "zod";
-import { Chess } from "chess.js";
 import { DynamicStructuredTool } from "@langchain/core/tools";
 import { query } from "../config/db.js";
+import { fenSchema } from "../validation/chessInputs.js";
+import {
+  EvalOutputSchema,
+  StockfishInputSchema,
+  runStockfishEvaluation,
+} from "../services/stockfishEngine.js";
+
+export { EvalOutputSchema, runStockfishEvaluation };
+export const EvalInputSchema = StockfishInputSchema;
 
 async function fetchWithRetry(url, options = {}, retries = 1) {
   const controller = new AbortController();
@@ -18,136 +26,8 @@ async function fetchWithRetry(url, options = {}, retries = 1) {
   }
 }
 
-const PIECE_VALUES = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
-
-function staticEvaluateBoard(chess) {
-  if (chess.isCheckmate()) {
-    return chess.turn() === "w" ? -10000 : 10000;
-  }
-  if (chess.isDraw()) return 0;
-
-  let score = 0;
-  const board = chess.board();
-  for (let r = 0; r < 8; r++) {
-    for (let c = 0; c < 8; c++) {
-      const piece = board[r][c];
-      if (!piece) continue;
-      let val = PIECE_VALUES[piece.type] || 0;
-      if ((r === 3 || r === 4) && (c === 3 || c === 4)) val += 25;
-      score += piece.color === "w" ? val : -val;
-    }
-  }
-  return score;
-}
-
-export function findBestMoveMinimax(fen, depth = 2) {
-  const chess = new Chess(fen);
-  const moves = chess.moves({ verbose: true });
-  if (moves.length === 0) return { bestMove: null, evalCp: staticEvaluateBoard(chess) };
-
-  const isMaximizing = chess.turn() === "w";
-  let bestMove = moves[0];
-  let bestScore = isMaximizing ? -Infinity : Infinity;
-
-  function alphabeta(node, d, alpha, beta, maximizing) {
-    if (d === 0 || node.isGameOver()) return staticEvaluateBoard(node);
-    const legal = node.moves();
-    if (maximizing) {
-      let maxEval = -Infinity;
-      for (const m of legal) {
-        node.move(m);
-        const ev = alphabeta(node, d - 1, alpha, beta, false);
-        node.undo();
-        maxEval = Math.max(maxEval, ev);
-        alpha = Math.max(alpha, ev);
-        if (beta <= alpha) break;
-      }
-      return maxEval;
-    } else {
-      let minEval = Infinity;
-      for (const m of legal) {
-        node.move(m);
-        const ev = alphabeta(node, d - 1, alpha, beta, true);
-        node.undo();
-        minEval = Math.min(minEval, ev);
-        beta = Math.min(beta, ev);
-        if (beta <= alpha) break;
-      }
-      return minEval;
-    }
-  }
-
-  for (const m of moves) {
-    chess.move(m);
-    const score = alphabeta(chess, depth - 1, -Infinity, Infinity, !isMaximizing);
-    chess.undo();
-    if (isMaximizing ? score > bestScore : score < bestScore) {
-      bestScore = score;
-      bestMove = m;
-    }
-  }
-
-  return {
-    bestMove: bestMove.san,
-    bestMoveUci: `${bestMove.from}${bestMove.to}${bestMove.promotion || ""}`,
-    evalCp: bestScore,
-  };
-}
-
-export const EvalInputSchema = z.object({
-  fen: z.string().min(10).describe("Valid FEN string of the chess position"),
-});
-
-export const EvalOutputSchema = z.object({
-  source: z.string(),
-  fen: z.string(),
-  evaluationCp: z.number().nullable(),
-  mateIn: z.number().nullable(),
-  bestMove: z.string(),
-  principalVariation: z.array(z.string()),
-  turn: z.enum(["w", "b"]),
-});
-
-export async function runStockfishEvaluation({ fen }) {
-  const chess = new Chess(fen);
-  const url = `https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=1`;
-
-  try {
-    const res = await fetchWithRetry(url);
-    if (res.ok) {
-      const data = await res.json();
-      const pv = data.pvs?.[0];
-      if (pv) {
-        const movesArr = pv.moves ? pv.moves.split(" ") : [];
-        return EvalOutputSchema.parse({
-          source: "Stockfish Cloud Engine (Lichess)",
-          fen,
-          evaluationCp: pv.cp ?? null,
-          mateIn: pv.mate ?? null,
-          bestMove: movesArr[0] || "N/A",
-          principalVariation: movesArr.slice(0, 5),
-          turn: chess.turn(),
-        });
-      }
-    }
-  } catch {
-    // Fallback below
-  }
-
-  const local = findBestMoveMinimax(fen, 2);
-  return EvalOutputSchema.parse({
-    source: "Local ChessMind Alpha-Beta Fallback Engine",
-    fen,
-    evaluationCp: local.evalCp,
-    mateIn: null,
-    bestMove: local.bestMove || "Game Over",
-    principalVariation: local.bestMove ? [local.bestMove] : [],
-    turn: chess.turn(),
-  });
-}
-
 export const OpeningInputSchema = z.object({
-  fen: z.string().min(10).describe("FEN string of the opening position"),
+  fen: fenSchema.describe("FEN string of the opening position"),
 });
 
 export const OpeningOutputSchema = z.object({
